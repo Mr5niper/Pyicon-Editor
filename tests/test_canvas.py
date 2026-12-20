@@ -297,6 +297,43 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed._on_mouse_up(ev(40, 14))
         self.assertEqual((self.ed.width(), self.ed.height()), (6, 14))
 
+    # --- rendering ---
+    def _count_renders(self):
+        calls = []
+        original = self.ed._compose_display_image
+        def counting(*a, **k):
+            calls.append(1)
+            return original(*a, **k)
+        self.ed._compose_display_image = counting
+        return calls
+
+    def test_zoom_step_renders_once(self):
+        self.root.deiconify()
+        self.root.geometry("400x300")
+        self.ed.load_image(Image.new("RGBA", (300, 300), RED))
+        self.root.update()  # first show: the canvas fits the image to the window
+        self.ed.set_zoom(4)
+        self.root.update()
+        calls = self._count_renders()
+        self.ed._on_mouse_wheel(SimpleNamespace(x=100, y=100, state=0x4, delta=120, num=0))
+        self.root.update()  # lets Tk's delayed scrollbar callbacks run
+        self.assertEqual(self.ed.zoom, 5)
+        self.assertEqual(len(calls), 1)
+
+    def test_scrolling_still_redraws(self):
+        self.root.deiconify()
+        self.root.geometry("400x300")
+        self.ed.load_image(Image.new("RGBA", (300, 300), RED))
+        self.root.update()  # first show: the canvas fits the image to the window
+        self.ed.set_zoom(8)
+        self.root.update()
+        calls = self._count_renders()
+        before = self.ed._last_view
+        self.ed.canvas.yview_scroll(10, "units")
+        self.root.update()
+        self.assertNotEqual(self.ed._last_view, before)
+        self.assertGreaterEqual(len(calls), 1)
+
     # --- quick actions ---
     def test_grayscale_keeps_transparency(self):
         self.layer().putpixel((0, 0), (0, 0, 0, 0))
