@@ -10,7 +10,7 @@ if str(CURRENT_DIR) not in sys.path:
 
 from gui.main_window import run_app
 from core.image_handler import load_image_with_alpha
-from core.icon_generator import prepare_image_for_size, save_ico_from_images
+from core.icon_generator import prepare_image_for_size, save_ico_from_images, pil_to_png_bytes
 from utils.helpers import parse_sizes_list
 
 
@@ -51,7 +51,7 @@ def run_cli_single(args):
         png_dir.mkdir(parents=True, exist_ok=True)
         for sz, im in prepared:
             out_png = png_dir / f"{output_path.stem}_{sz}.png"
-            im.save(out_png, format="PNG", optimize=True)
+            out_png.write_bytes(pil_to_png_bytes(im))
         print(f"Saved PNG set to: {png_dir}")
 
     print(f"Exported ICO: {output_path}")
@@ -103,13 +103,6 @@ def run_cli_batch(args):
         except Exception as e:
             print(f"[FAIL] {path.name}: {e}")
     print(f"Batch complete. {count} icons exported to {out_dir}")
-
-
-def pil_to_png_bytes(im):
-    from io import BytesIO
-    buf = BytesIO()
-    im.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
 
 
 def main():

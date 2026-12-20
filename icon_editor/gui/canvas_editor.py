@@ -1,12 +1,78 @@
+import os
+import time
 import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox
 from PIL import Image, ImageTk, ImageDraw, ImageOps, ImageChops, ImageFont
-from core.editor_tools import ToolType, UndoRedoStack, flood_fill, draw_brush_line
+from core.editor_tools import (
+    ToolType, UndoRedoStack, flood_fill, erase_region, draw_brush_line, color_mask,
+)
 from core.transparency import create_checkerboard
 from utils.helpers import clamp
 
+# Undo history keeps at most this many snapshots and this much pixel memory
+UNDO_LIMIT = 50
+UNDO_MAX_BYTES = 512 * 1024 * 1024
+
+SHAPE_TOOLS = (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE)
+
+# Ignore canvas clicks this soon (seconds) after the window changes size. When a
+# title-bar double-click maximizes or restores the window, the canvas can end up
+# under the still-pressed mouse button and Tk then reports a click on it.
+RESIZE_CLICK_GUARD = 0.3
+
+# Largest canvas side, in pixels (same limit as File > New)
+MAX_CANVAS_SIDE = 4096
+
+# Canvas-size handles: size at 96 DPI (scaled up on high-DPI screens), and the
+# empty margin kept right of and below the image so they always have room
+HANDLE_SIZE = 7
+HANDLE_PAD = 24
+
+_WINDOWS = os.name == "nt"
+HANDLE_CURSORS = {
+    "e": "size_we" if _WINDOWS else "sb_h_double_arrow",
+    "s": "size_ns" if _WINDOWS else "sb_v_double_arrow",
+    "se": "size_nw_se" if _WINDOWS else "bottom_right_corner",
+}
+DEFAULT_CURSOR = "cross"
+MOVE_CURSOR = "fleur"
+
+
+def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
+    """alpha_composite src onto dst at (x, y), clipping anything outside dst (x/y may be negative)."""
+    sx0 = max(0, -x)
+    sy0 = max(0, -y)
+    dx = max(0, x)
+    dy = max(0, y)
+    w = min(src.width - sx0, dst.width - dx)
+    h = min(src.height - sy0, dst.height - dy)
+    if w <= 0 or h <= 0:
+        return
+    dst.alpha_composite(src, dest=(dx, dy), source=(sx0, sy0, sx0 + w, sy0 + h))
+
+
+def _snapshot_bytes(snap) -> int:
+    total = sum(ly.width * ly.height * 4 for ly in snap["layers"])
+    floating = snap["selection"][2]
+    if floating is not None:
+        total += floating.width * floating.height * 4
+    return total
+
 
 class CanvasEditor(ttk.Frame):
+    """
+    Pixel canvas with layers.
+
+    Conventions:
+    - sel_rect is an INCLUSIVE, normalized pixel rectangle (x0, y0, x1, y1);
+      a selection from (2,2) to (5,5) covers 4x4 pixels.
+    - Every edit is applied first and then recorded with _push_state(), so each
+      history entry is the state after an edit (the first is the start state).
+    - Brush strokes and shapes are drawn into a separate stroke layer and
+      alpha-blended onto the active layer when the mouse is released, so a
+      color with alpha < 255 tints what is underneath instead of cutting a hole.
+    """
+
     def __init__(
         self,
         parent,
@@ -16,6 +82,7 @@ class CanvasEditor(ttk.Frame):
         on_zoom_change=None,
         on_layers_changed=None,
         on_color_ui=None,
+        on_tool_change=None,
     ):
         super().__init__(parent)
         self.parent = parent
@@ -25,6 +92,7 @@ class CanvasEditor(ttk.Frame):
         self.on_zoom_change = on_zoom_change or (lambda z: None)
         self.on_layers_changed = on_layers_changed or (lambda: None)
         self.on_color_ui = on_color_ui or (lambda rgba: None)
+        self.on_tool_change = on_tool_change or (lambda tool: None)
 
         self._bg_cache = None
 
@@ -32,18 +100,22 @@ class CanvasEditor(ttk.Frame):
         self.layer_visible: list[bool] = []
         self.layer_names: list[str] = []
         self.active_layer = 0
+        self._layer_counter = 0
 
         self._composite_cache: Image.Image | None = None
         self._composite_dirty = True
 
         self._display_image = None
         self._canvas_image_id = None
+        self._is_refreshing = False
         self.zoom = 4
         self.show_grid = False
 
         self._space_pan_active = False
 
         self.tool = ToolType.PENCIL
+        # Tool to return to after the Eyedropper picks a color (like Paint)
+        self._tool_before_eyedropper = ToolType.PENCIL
         self.brush_size = 5
         self.color = (0, 0, 0, 255)
         self.alpha = 255
@@ -57,18 +129,22 @@ class CanvasEditor(ttk.Frame):
         self.sel_floating = None
         self.sel_offset = (0, 0)
 
-        # Gestures
-        self.is_drawing = False
+        # Gesture state (one mouse press -> drag -> release)
+        self._gesture = False
+        self._gesture_changed = False
+        self._moving_selection = False  # current gesture drags the selection
+        self._resize_handle = None      # "e", "s" or "se" while dragging a canvas-size handle
+        self._resize_target = None      # (w, h) shown while dragging a handle
         self.last_pos = None
 
-        # Shapes
+        # In-progress brush stroke or shape, blended onto the active layer on release
+        self._stroke: Image.Image | None = None
         self.shape_start = None
-        self.preview_image = None
         self.clipboard_image = None
-        
-        self.history = UndoRedoStack(limit=50)
+
+        self.history = UndoRedoStack(limit=UNDO_LIMIT, max_bytes=UNDO_MAX_BYTES, size_of=_snapshot_bytes)
         self.is_unsaved = False
-        
+
         self._build_ui()
         # NOTE: Do not call new_blank here; main_window triggers it after widget exists.
 
@@ -81,32 +157,41 @@ class CanvasEditor(ttk.Frame):
         return self.layers[0].height if self.layers else 0
 
     # ---------- Composite ----------
+    def _invalidate(self):
+        self._composite_dirty = True
+
     def _mark_dirty(self):
         self._composite_dirty = True
         self.is_unsaved = True
 
+    def _render_region(self, box, overlays=True) -> Image.Image:
+        """
+        Composite the visible layers inside box (x0, y0, x1, y1; exclusive end).
+        With overlays, the in-progress stroke and the floating selection are
+        drawn on the active layer at its place in the stack.
+        """
+        x0, y0, x1, y1 = box
+        out = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+        for i, (ly, vis) in enumerate(zip(self.layers, self.layer_visible)):
+            if not vis:
+                continue
+            part = ly.crop(box)
+            if overlays and i == self.active_layer:
+                if self._stroke is not None:
+                    part.alpha_composite(self._stroke.crop(box))
+                if self.sel_floating is not None:
+                    _composite_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
+            out.alpha_composite(part)
+        return out
+
     def get_composite(self):
+        """Flattened visible layers (without in-progress overlays)."""
         if not self.layers:
             return None
         if self._composite_dirty or self._composite_cache is None:
-            base = Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
-            for ly, vis in zip(self.layers, self.layer_visible):
-                if vis:
-                    base.alpha_composite(ly)
-            self._composite_cache = base
+            self._composite_cache = self._render_region((0, 0, self.width(), self.height()), overlays=False)
             self._composite_dirty = False
         return self._composite_cache.copy()
-
-    def _get_composite_with_preview(self):
-        comp = self.get_composite()
-        if comp is None:
-            return None
-        comp = comp.copy()
-        if self.sel_floating is not None:
-            comp.alpha_composite(self.sel_floating, self.sel_offset)
-        if self.preview_image is not None:
-            comp.alpha_composite(self.preview_image)
-        return comp
 
     # ---------- Layer controls ----------
     def active_layer_index(self):
@@ -115,58 +200,72 @@ class CanvasEditor(ttk.Frame):
     def get_layer_list(self):
         return [(self.layer_names[i], self.layer_visible[i]) for i in range(len(self.layers))]
 
+    def _layers_edited(self, status):
+        self._mark_dirty()
+        self._push_state()
+        self._refresh_display()
+        self.on_layers_changed()
+        self.on_status(status)
+
     def set_active_layer(self, idx: int):
-        if 0 <= idx < len(self.layers):
+        if 0 <= idx < len(self.layers) and idx != self.active_layer:
+            self._commit_floating_selection()
             self.active_layer = idx
+            self.on_layers_changed()
             self.on_status(f"Active layer: {self.layer_names[idx]}")
 
     def layer_add(self):
         if not self.layers:
             return
-        self._push_state()
-        new_layer = Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
-        self.layers.insert(self.active_layer + 1, new_layer)
-        self.layer_visible.insert(self.active_layer + 1, True)
-        self.layer_names.insert(self.active_layer + 1, f"Layer {len(self.layers)}")
-        self.active_layer += 1
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_layers_changed()
+        self._commit_floating_selection()
+        self._layer_counter += 1
+        idx = self.active_layer + 1
+        self.layers.insert(idx, Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0)))
+        self.layer_visible.insert(idx, True)
+        self.layer_names.insert(idx, f"Layer {self._layer_counter}")
+        self.active_layer = idx
+        self._layers_edited(f"Added {self.layer_names[idx]}")
 
     def layer_delete(self):
         if len(self.layers) <= 1:
             messagebox.showinfo("Cannot delete", "At least one layer is required.")
             return
-        self._push_state()
+        self._commit_floating_selection()
+        name = self.layer_names[self.active_layer]
         del self.layers[self.active_layer]
         del self.layer_visible[self.active_layer]
         del self.layer_names[self.active_layer]
         self.active_layer = max(0, self.active_layer - 1)
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_layers_changed()
+        self._layers_edited(f"Deleted {name}")
 
     def layer_move(self, direction: int):
+        """direction +1 moves the active layer up (toward the top of the stack)."""
         i = self.active_layer
         j = i + direction
         if 0 <= i < len(self.layers) and 0 <= j < len(self.layers):
-            self._push_state()
+            self._commit_floating_selection()
             self.layers[i], self.layers[j] = self.layers[j], self.layers[i]
             self.layer_visible[i], self.layer_visible[j] = self.layer_visible[j], self.layer_visible[i]
             self.layer_names[i], self.layer_names[j] = self.layer_names[j], self.layer_names[i]
             self.active_layer = j
-            self._mark_dirty()
-            self._refresh_display()
-            self.on_layers_changed()
+            self._layers_edited(f"Moved {self.layer_names[j]} {'up' if direction > 0 else 'down'}")
 
-    def layer_toggle_visibility(self):
+    def layer_toggle_visibility(self, idx: int | None = None):
         if not self.layers:
             return
-        self._push_state()
-        self.layer_visible[self.active_layer] = not self.layer_visible[self.active_layer]
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_layers_changed()
+        idx = self.active_layer if idx is None else idx
+        if not 0 <= idx < len(self.layers):
+            return
+        self.layer_visible[idx] = not self.layer_visible[idx]
+        state = "shown" if self.layer_visible[idx] else "hidden"
+        self._layers_edited(f"{self.layer_names[idx]} {state}")
+
+    def layer_rename(self, idx: int, name: str):
+        name = (name or "").strip()
+        if not (0 <= idx < len(self.layers)) or not name or name == self.layer_names[idx]:
+            return
+        self.layer_names[idx] = name
+        self._layers_edited(f"Renamed layer to {name}")
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -178,7 +277,6 @@ class CanvasEditor(ttk.Frame):
         self.canvas = tk.Canvas(self, bg="#3a3a3a", highlightthickness=0, cursor="cross")
         self.canvas.grid(row=0, column=0, sticky="nsew")
 
-        # Restore the missing scrollbars
         self.hbar = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
         self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         # Link scroll updates to immediately refresh our viewport-cropped image
@@ -186,12 +284,11 @@ class CanvasEditor(ttk.Frame):
             xscrollcommand=lambda f, l: (self.hbar.set(f, l), self._refresh_display()),
             yscrollcommand=lambda f, l: (self.vbar.set(f, l), self._refresh_display())
         )
-        
+
         self.hbar.grid(row=1, column=0, sticky="ew")
         self.vbar.grid(row=0, column=1, sticky="ns")
 
         self.canvas.bind("<Button-1>", lambda e: self.canvas.focus_set(), add="+")
-        self.canvas.bind("<Button-2>", lambda e: self.canvas.focus_set(), add="+")
         self.canvas.bind("<Button-3>", lambda e: self.canvas.focus_set(), add="+")
         self.canvas.bind("<KeyPress-space>", self._on_space_down)
         self.canvas.bind("<KeyRelease-space>", self._on_space_up)
@@ -202,7 +299,7 @@ class CanvasEditor(ttk.Frame):
 
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<Leave>", lambda e: self.on_cursor(None, None))
-        self.canvas.bind("<ButtonPress-1>", self._on_mouse_down)
+        self.canvas.bind("<ButtonPress-1>", self._on_mouse_down, add="+")
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
 
@@ -212,8 +309,8 @@ class CanvasEditor(ttk.Frame):
         self.canvas.bind("<Button-5>", self._on_mouse_wheel)
         self.canvas.bind("<Shift-Button-4>", self._on_mouse_wheel)
         self.canvas.bind("<Shift-Button-5>", self._on_mouse_wheel)
-        
-        # Safely bind Linux horizontal scroll buttons (Windows will ignore this without crashing)
+
+        # Linux horizontal scroll buttons (Windows ignores these)
         try:
             self.canvas.bind("<Button-6>", self._on_mouse_wheel)
             self.canvas.bind("<Button-7>", self._on_mouse_wheel)
@@ -223,43 +320,56 @@ class CanvasEditor(ttk.Frame):
         self._first_fit_done = False
         self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
 
+        # Scale the canvas-size handles with the screen DPI so they stay easy to grab
+        dpi_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+        self._handle_size = round(HANDLE_SIZE * dpi_scale)
+        self._handle_pad = round(HANDLE_PAD * dpi_scale)
+
+        self._toplevel = self.winfo_toplevel()
+        self._window_size = None
+        self._window_resized_at = float("-inf")
+        self._toplevel.bind("<Configure>", self._on_window_configure, add="+")
+
+    def _on_window_configure(self, event):
+        # A toplevel's <Configure> binding also fires for its child widgets; only track the window itself
+        if event.widget is not self._toplevel:
+            return
+        size = (event.width, event.height)
+        if size != self._window_size:
+            self._window_size = size
+            self._window_resized_at = time.monotonic()
+
     def _on_canvas_configure(self, event):
         if not self._first_fit_done and self.layers:
             self.fit_to_window()
             self._first_fit_done = True
 
     # ---------- Lifecycle ----------
-    def new_blank(self, size):
-        w, h = size
-        self.layers = [Image.new("RGBA", (w, h), (0, 0, 0, 0))]
+    def _start_document(self, layer: Image.Image, name: str, status: str):
+        self.layers = [layer]
         self.layer_visible = [True]
-        self.layer_names = ["Layer 1"]
+        self.layer_names = [name]
         self.active_layer = 0
+        self._layer_counter = 1
         self._reset_selection()
+        self._stroke = None
+        self._gesture = False
+        self._bg_cache = None
+        self._invalidate()
         self.history.clear()
         self._push_state()
-        self._mark_dirty()
         self.fit_to_window()
-        self.on_status(f"New {w}x{h} canvas")
-        self.on_size_change(w, h)
+        self.on_status(status)
+        self.on_size_change(layer.width, layer.height)
         self.on_layers_changed()
         self.is_unsaved = False
 
+    def new_blank(self, size):
+        w, h = size
+        self._start_document(Image.new("RGBA", (w, h), (0, 0, 0, 0)), "Layer 1", f"New {w}x{h} canvas")
+
     def load_image(self, image):
-        img = image.convert("RGBA")
-        self.layers = [img]
-        self.layer_visible = [True]
-        self.layer_names = ["Background"]
-        self.active_layer = 0
-        self._reset_selection()
-        self.history.clear()
-        self._push_state()
-        self._mark_dirty()
-        self.fit_to_window()
-        self.on_status("Image loaded")
-        self.on_size_change(img.width, img.height)
-        self.on_layers_changed()
-        self.is_unsaved = False
+        self._start_document(image.convert("RGBA"), "Background", "Image loaded")
 
     def _reset_selection(self):
         self.sel_active = False
@@ -267,7 +377,6 @@ class CanvasEditor(ttk.Frame):
         self.sel_rect = None
         self.sel_floating = None
         self.sel_offset = (0, 0)
-        self.preview_image = None
 
     # ---------- View ----------
     def set_zoom(self, zoom: int):
@@ -283,50 +392,78 @@ class CanvasEditor(ttk.Frame):
             return
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
-        zw = cw // max(1, self.width())
-        zh = ch // max(1, self.height())
-        z = max(1, min(zw, zh))
-        self.zoom = clamp(z, 1, 16)
+        # Leave room for the canvas-size handles so fitting doesn't add scrollbars
+        zw = (cw - self._handle_pad) // max(1, self.width())
+        zh = (ch - self._handle_pad) // max(1, self.height())
+        self.zoom = clamp(max(1, min(zw, zh)), 1, 16)
         self._refresh_display()
         self.reset_scroll()
         self.on_zoom_change(self.zoom)
 
     def reset_scroll(self):
-        bbox = self.canvas.bbox("all")
-        if not bbox:
-            return
-
-        x0, y0, x1, y1 = bbox
-        w = x1 - x0
-        h = y1 - y0
-        cw = self.canvas.winfo_width()
-        ch = self.canvas.winfo_height()
-
-        # If the image is smaller than the viewport, always pin to top-left
-        if w <= cw:
-            self.canvas.xview_moveto(0)
-        else:
-            self.canvas.xview_moveto(0)
-
-        if h <= ch:
-            self.canvas.yview_moveto(0)
-        else:
-            self.canvas.yview_moveto(0)
+        """Scroll back to the top-left corner of the canvas."""
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
 
     def set_grid(self, show: bool):
         self.show_grid = show
         self._refresh_display()
 
+    # ---------- Canvas size ----------
+    def resize_canvas(self, width: int, height: int, scale: bool = False, smooth: bool = True) -> bool:
+        """
+        Change the canvas size. By default the image keeps its place at the
+        top-left and is cropped or extended with transparency (like dragging
+        Paint's canvas handles). With scale, every layer is resized to the new
+        size instead (smooth = Lanczos, otherwise nearest-neighbor for crisp pixels).
+        Returns True if the size changed.
+        """
+        if not self.layers:
+            return False
+        width = clamp(width, 1, MAX_CANVAS_SIDE)
+        height = clamp(height, 1, MAX_CANVAS_SIDE)
+        old_w, old_h = self.width(), self.height()
+        if (width, height) == (old_w, old_h):
+            return False
+
+        self._commit_floating_selection()
+        if scale:
+            method = Image.LANCZOS if smooth else Image.NEAREST
+            self.layers = [ly.resize((width, height), method) for ly in self.layers]
+        else:
+            resized = []
+            for ly in self.layers:
+                new = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                new.paste(ly, (0, 0))
+                resized.append(new)
+            self.layers = resized
+
+        self._reset_selection()
+        self._stroke = None
+        self._mark_dirty()
+        self._push_state()
+        self._refresh_display()
+        self.on_size_change(width, height)
+        self.on_layers_changed()
+        verb = "Scaled image" if scale else "Canvas resized"
+        self.on_status(f"{verb}: {old_w}x{old_h} \u2192 {width}x{height}")
+        return True
+
     # ---------- Tool settings ----------
     def set_tool(self, tool: ToolType):
-        if self.tool == ToolType.MOVE and self.sel_floating is not None and tool != ToolType.MOVE:
+        # The Select and Move tools can both drag a floating selection; any other tool places it
+        if tool not in (ToolType.MOVE, ToolType.SELECTION):
             self._commit_floating_selection()
+        if tool == ToolType.EYEDROPPER and self.tool != ToolType.EYEDROPPER:
+            self._tool_before_eyedropper = self.tool
+        changed = tool != self.tool
         self.tool = tool
+        if changed:
+            self.on_tool_change(tool)
         self.on_status(f"Tool: {tool.value}")
 
     def set_brush_size(self, size: int):
-        size = clamp(size, 1, 128)
-        self.brush_size = size
+        self.brush_size = clamp(size, 1, 128)
         self.on_status(f"Brush size: {self.brush_size}")
 
     def set_alpha(self, alpha: int):
@@ -334,14 +471,15 @@ class CanvasEditor(ttk.Frame):
         r, g, b, _ = self.color
         self.set_color((r, g, b, self.alpha))
 
-    def set_color(self, rgba):
-        # Force the color tuple to use the current live canvas alpha variable 
-        # instead of letting the color dialog override it with 255
+    def set_color(self, rgba, keep_alpha=True):
+        """Set the paint color. With keep_alpha the Alpha slider value is kept; otherwise rgba[3] is used."""
+        if not keep_alpha and len(rgba) > 3:
+            self.alpha = clamp(int(rgba[3]), 0, 255)
         self.color = (
             clamp(int(rgba[0]), 0, 255),
             clamp(int(rgba[1]), 0, 255),
             clamp(int(rgba[2]), 0, 255),
-            self.alpha  # <--- Retain your slider's value here
+            self.alpha,
         )
         try:
             self.on_color_ui(self.color)
@@ -358,170 +496,168 @@ class CanvasEditor(ttk.Frame):
         self.on_status(f"Fill tolerance: {self.fill_tolerance}")
 
     # ---------- Quick Actions ----------
-    def quick_invert(self):
+    def _apply_to_active_layer(self, fn, status):
         if not self.layers:
             return
-        ly = self.layers[self.active_layer]
-        self._push_state()
-        r, g, b, a = ly.split()
-        r, g, b = ImageChops.invert(r), ImageChops.invert(g), ImageChops.invert(b)
-        self.layers[self.active_layer] = Image.merge("RGBA", (r, g, b, a))
+        self._commit_floating_selection()
+        self.layers[self.active_layer] = fn(self.layers[self.active_layer])
         self._mark_dirty()
+        self._push_state()
         self._refresh_display()
-        self.on_status("Inverted colors")
+        self.on_status(status)
+
+    def quick_invert(self):
+        def invert(ly):
+            r, g, b, a = ly.split()
+            return Image.merge("RGBA", (ImageChops.invert(r), ImageChops.invert(g), ImageChops.invert(b), a))
+        self._apply_to_active_layer(invert, "Inverted colors")
 
     def quick_grayscale(self):
-        if not self.layers:
-            return
-        self._push_state()
-        self.layers[self.active_layer] = ImageOps.grayscale(self.layers[self.active_layer]).convert("RGBA")
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_status("Grayscale applied")
+        def gray(ly):
+            g = ImageOps.grayscale(ly)
+            return Image.merge("RGBA", (g, g, g, ly.getchannel("A")))
+        self._apply_to_active_layer(gray, "Grayscale applied")
 
     def quick_flip_h(self):
-        if not self.layers:
-            return
-        self._push_state()
-        self.layers[self.active_layer] = self.layers[self.active_layer].transpose(Image.FLIP_LEFT_RIGHT)
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_status("Flipped horizontally")
+        self._apply_to_active_layer(lambda ly: ly.transpose(Image.FLIP_LEFT_RIGHT), "Flipped horizontally")
 
     def quick_flip_v(self):
-        if not self.layers:
-            return
-        self._push_state()
-        self.layers[self.active_layer] = self.layers[self.active_layer].transpose(Image.FLIP_TOP_BOTTOM)
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_status("Flipped vertically")
+        self._apply_to_active_layer(lambda ly: ly.transpose(Image.FLIP_TOP_BOTTOM), "Flipped vertically")
 
     def quick_trim_transparent(self):
-        comp = self.get_composite()
-        if comp is None:
+        if not self.layers:
             return
-        bbox = comp.split()[3].getbbox()
+        self._commit_floating_selection()
+        comp = self.get_composite()
+        bbox = comp.getchannel("A").getbbox()
         if not bbox:
             self.on_status("Nothing to trim (no opaque pixels)")
             return
-        self._push_state()
-        for i in range(len(self.layers)):
-            self.layers[i] = self.layers[i].crop(bbox)
+        if bbox == (0, 0, self.width(), self.height()):
+            self.on_status("Nothing to trim")
+            return
+        self.layers = [ly.crop(bbox) for ly in self.layers]
+        self._reset_selection()
         self._mark_dirty()
+        self._push_state()
         self._refresh_display()
         self.on_size_change(self.width(), self.height())
         self.on_layers_changed()
         self.on_status("Trimmed transparent borders")
 
+    def make_background_transparent(self):
+        """Make every pixel on the active layer that matches the most common corner color transparent."""
+        if not self.layers:
+            return
+        self._commit_floating_selection()
+        img = self.layers[self.active_layer]
+        corners = [(0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)]
+        samples = [img.getpixel(c)[:3] for c in corners]
+        target = max(set(samples), key=samples.count)
+        mask = color_mask(img, target)
+        if mask.getbbox() is None:
+            self.on_status("No background pixels found")
+            return
+        alpha = img.getchannel("A")
+        alpha.paste(0, mask=mask)
+        img.putalpha(alpha)
+        self._mark_dirty()
+        self._push_state()
+        self._refresh_display()
+        self.on_status("Background made transparent")
+
     # ---------- Selection ----------
-    
+    def _sel_bounds(self):
+        """Inclusive bounds of the current selection (floating or not), or None."""
+        if self.sel_floating is not None:
+            x0, y0 = self.sel_offset
+            return x0, y0, x0 + self.sel_floating.width - 1, y0 + self.sel_floating.height - 1
+        if self.sel_active and self.sel_rect is not None:
+            return self._norm_rect(self.sel_rect)
+        return None
+
     def select_all(self):
         if not self.layers:
             return False
-            
-        # If we are dragging a floating selection, commit it to the canvas first
-        if self.sel_floating is not None:
-            self._commit_floating_selection()
-            
-        # Set the selection rectangle to the full dimensions of the canvas
+        self._commit_floating_selection()
         self.sel_active = True
         self.sel_start = (0, 0)
-        self.sel_rect = (0, 0, self.width(), self.height())
-        
+        self.sel_rect = (0, 0, self.width() - 1, self.height() - 1)
         self._refresh_display()
         self.on_status("Selected all")
         return True
-    
+
     def clear_selection(self):
-        if self.sel_floating is not None:
-            self._commit_floating_selection()
-        self.sel_active = False
-        self.sel_start = None
-        self.sel_rect = None
-        self.preview_image = None
+        self._commit_floating_selection()
+        self._reset_selection()
         self._refresh_display()
         self.on_status("Selection cleared")
 
     def delete_selection(self):
-        """Fills the currently selected bounding box area with full transparency."""
-        if not self.layers or not self.sel_active or not self.sel_rect:
+        """Clear the selected area to transparency (or drop a floating selection)."""
+        if not self.layers:
             return
-            
-        self._push_state()
-        x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
-        
-        # Draw a transparent rectangle. 
-        # By using x1 and y1 directly (exclusive boundary), 
-        # Pillow will cover the range from x0 to x1-1 (which includes the last pixel).
-        draw = ImageDraw.Draw(self.layers[self.active_layer], "RGBA")
-        draw.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
-        
+        if self.sel_floating is not None:
+            self._reset_selection()
+        elif self.sel_active and self.sel_rect is not None:
+            x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
+            ImageDraw.Draw(self.layers[self.active_layer]).rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        else:
+            return
         self._mark_dirty()
+        self._push_state()
         self._refresh_display()
         self.on_status("Selection cleared to transparency")
 
     def _copy_to_os_clipboard(self, image: Image.Image):
-        """Helper to push PIL images to the Windows OS clipboard in DIB and PNG formats."""
+        """Push a PIL image to the Windows clipboard in DIB and PNG formats."""
         import os
         if os.name != 'nt':
             return
-            
+
         import ctypes
         from ctypes import wintypes
         from io import BytesIO
-        
+
         try:
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
-            
-            # FIX: Explicitly define 64-bit handle types so ctypes doesn't truncate the memory pointers!
+
+            # 64-bit handle types so ctypes doesn't truncate pointers
             user32.OpenClipboard.argtypes = [wintypes.HWND]
             user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
             user32.SetClipboardData.restype = wintypes.HANDLE
-            
             kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
             kernel32.GlobalAlloc.restype = wintypes.HANDLE
-            
             kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
             kernel32.GlobalLock.restype = wintypes.LPVOID
-            
             kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
-            
             user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
             user32.RegisterClipboardFormatW.restype = wintypes.UINT
-            
+
+            def put(fmt, data):
+                h_mem = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+                p_mem = kernel32.GlobalLock(h_mem)
+                ctypes.memmove(p_mem, data, len(data))
+                kernel32.GlobalUnlock(h_mem)
+                user32.SetClipboardData(fmt, h_mem)
+
             user32.OpenClipboard(0)
             user32.EmptyClipboard()
-            
-            # 1. DIB Format (Fallback for older apps like classic MS Paint)
-            output_dib = BytesIO()
+
+            # 1. DIB (for older apps such as classic Paint), flattened on white
             bg = Image.new("RGB", image.size, (255, 255, 255))
-            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
-                bg.paste(image, mask=image.convert("RGBA").split()[3])
-            else:
-                bg.paste(image)
-            bg.save(output_dib, "DIB")
-            data_dib = output_dib.getvalue()
-            
-            hMem_dib = kernel32.GlobalAlloc(0x0002, len(data_dib)) # GMEM_MOVEABLE
-            pMem_dib = kernel32.GlobalLock(hMem_dib)
-            ctypes.memmove(pMem_dib, data_dib, len(data_dib))
-            kernel32.GlobalUnlock(hMem_dib)
-            user32.SetClipboardData(8, hMem_dib) # CF_DIB = 8
-            
-            # 2. PNG Format (For modern apps like Discord/Photoshop to preserve alpha transparency)
-            png_format = user32.RegisterClipboardFormatW("PNG")
-            output_png = BytesIO()
-            image.save(output_png, "PNG")
-            data_png = output_png.getvalue()
-            
-            hMem_png = kernel32.GlobalAlloc(0x0002, len(data_png))
-            pMem_png = kernel32.GlobalLock(hMem_png)
-            ctypes.memmove(pMem_png, data_png, len(data_png))
-            kernel32.GlobalUnlock(hMem_png)
-            user32.SetClipboardData(png_format, hMem_png)
-            
+            rgba = image.convert("RGBA")
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            out_dib = BytesIO()
+            bg.save(out_dib, "DIB")
+            put(8, out_dib.getvalue())  # CF_DIB
+
+            # 2. PNG (keeps alpha in modern apps)
+            out_png = BytesIO()
+            image.save(out_png, "PNG")
+            put(user32.RegisterClipboardFormatW("PNG"), out_png.getvalue())
+
             user32.CloseClipboard()
         except Exception as e:
             print(f"OS Clipboard error: {e}")
@@ -533,31 +669,28 @@ class CanvasEditor(ttk.Frame):
     def copy_selection(self):
         if not self.layers:
             return False
-            
         if self.sel_floating is not None:
             self.clipboard_image = self.sel_floating.copy()
-            self._copy_to_os_clipboard(self.clipboard_image)  # <-- Push to Windows
-            self.on_status("Selection copied to system clipboard")
-            return True
         elif self.sel_active and self.sel_rect is not None:
             x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
-            self.clipboard_image = self.layers[self.active_layer].crop((x0, y0, x1, y1))
-            self._copy_to_os_clipboard(self.clipboard_image)  # <-- Push to Windows
-            self.on_status("Selection copied to system clipboard")
-            return True
+            self.clipboard_image = self.layers[self.active_layer].crop((x0, y0, x1 + 1, y1 + 1))
         else:
             self.on_status("Nothing selected to copy")
             return False
+        self._copy_to_os_clipboard(self.clipboard_image)
+        self.on_status("Selection copied to system clipboard")
+        return True
 
     def paste_selection(self):
-        # Try to intercept pixel data directly from the Windows OS clipboard first
-        from PIL import ImageGrab
+        if not self.layers:
+            return False
+        # Prefer pixel data (or a copied image file) from the OS clipboard
         try:
+            from PIL import ImageGrab
             os_clip = ImageGrab.grabclipboard()
             if isinstance(os_clip, Image.Image):
                 self.clipboard_image = os_clip.convert("RGBA")
-            # Bonus: If the user copied an image file from Windows Explorer, intercept the file path and open it
-            elif isinstance(os_clip, list) and len(os_clip) > 0 and isinstance(os_clip[0], str):
+            elif isinstance(os_clip, list) and os_clip and isinstance(os_clip[0], str):
                 try:
                     self.clipboard_image = Image.open(os_clip[0]).convert("RGBA")
                 except Exception:
@@ -565,32 +698,26 @@ class CanvasEditor(ttk.Frame):
         except Exception:
             pass
 
-        if not getattr(self, "clipboard_image", None):
+        if self.clipboard_image is None:
             self.on_status("Clipboard is empty")
             return False
-            
-        # If we are already dragging something else, commit it to the canvas first
-        if self.sel_floating is not None:
-            self._commit_floating_selection()
-            
-        self._push_state()
-        
-        # Load the clipboard image as a new floating selection
+
+        self._commit_floating_selection()
+
+        # Paste at the top-left of the current view
+        x0 = max(0, int(self.canvas.canvasx(0) / self.zoom))
+        y0 = max(0, int(self.canvas.canvasy(0) / self.zoom))
         self.sel_floating = self.clipboard_image.copy()
-        
-        # Calculate coordinates to paste it near the top-left of the user's current scroll view
-        x0 = int(self.canvas.canvasx(0) / self.zoom)
-        y0 = int(self.canvas.canvasy(0) / self.zoom)
-        
         self.sel_offset = (x0, y0)
-        x1 = x0 + self.sel_floating.width
-        y1 = y0 + self.sel_floating.height
-        
-        self.sel_rect = (x0, y0, x1, y1)
+        self.sel_rect = (x0, y0, x0 + self.sel_floating.width - 1, y0 + self.sel_floating.height - 1)
         self.sel_active = True
-        self.tool = ToolType.MOVE
-        
+        # Like Paint: the pasted image is a selection you can drag with the Select tool
+        if self.tool not in (ToolType.MOVE, ToolType.SELECTION):
+            self.tool = ToolType.SELECTION
+            self.on_tool_change(self.tool)
+
         self._mark_dirty()
+        self._push_state()
         self._refresh_display()
         self.on_status("Pasted selection from system clipboard")
         return True
@@ -598,31 +725,70 @@ class CanvasEditor(ttk.Frame):
     # ---------- Events ----------
     def _on_space_down(self, event):
         self._space_pan_active = True
-        self.canvas.config(cursor="fleur")
+        self.canvas.config(cursor=MOVE_CURSOR)
 
     def _on_space_up(self, event):
         self._space_pan_active = False
-        self.canvas.config(cursor="cross")
+        self.canvas.config(cursor=DEFAULT_CURSOR)
 
     def _on_pan_press(self, event):
+        self.canvas.focus_set()
         self.canvas.scan_mark(event.x, event.y)
-        self.canvas.config(cursor="fleur")
+        self.canvas.config(cursor=MOVE_CURSOR)
 
     def _on_pan_drag(self, event):
         self.canvas.scan_dragto(event.x, event.y, gain=1)
 
     def _on_pan_release(self, event):
-        self.canvas.config(cursor="cross")
-
-    def _image_to_canvas(self, x, y):
-        return (x * self.zoom), (y * self.zoom)
+        self.canvas.config(cursor=DEFAULT_CURSOR)
 
     def _canvas_to_image(self, cx, cy):
-        x0 = self.canvas.canvasx(0)
-        y0 = self.canvas.canvasy(0)
-        ix = int((cx + x0) // self.zoom)
-        iy = int((cy + y0) // self.zoom)
+        ix = int((cx + self.canvas.canvasx(0)) // self.zoom)
+        iy = int((cy + self.canvas.canvasy(0)) // self.zoom)
         return ix, iy
+
+    def _handle_boxes(self):
+        """Screen boxes (canvas coords) of the right, bottom and corner canvas-size handles."""
+        w = self.width() * self.zoom
+        h = self.height() * self.zoom
+        s = self._handle_size
+        mid_x, mid_y = w // 2, h // 2
+        return {
+            "e": (w + 1, mid_y - s // 2, w + 1 + s, mid_y - s // 2 + s),
+            "s": (mid_x - s // 2, h + 1, mid_x - s // 2 + s, h + 1 + s),
+            "se": (w + 1, h + 1, w + 1 + s, h + 1 + s),
+        }
+
+    def _handle_at(self, event):
+        """
+        Which canvas-size handle (if any) is under the mouse. A few pixels of slack
+        make them easy to grab, but never over the image itself, so painting near
+        the right or bottom edge is unaffected.
+        """
+        if not self.layers:
+            return None
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        w = self.width() * self.zoom
+        h = self.height() * self.zoom
+        slack = 3
+        for name, (x0, y0, x1, y1) in self._handle_boxes().items():
+            left = max(x0 - slack, w) if name in ("e", "se") else x0 - slack
+            top = max(y0 - slack, h) if name in ("s", "se") else y0 - slack
+            if left <= x <= x1 + slack and top <= y <= y1 + slack:
+                return name
+        return None
+
+    def _over_selection(self, ix, iy):
+        bounds = self._sel_bounds()
+        if bounds is None:
+            return False
+        x0, y0, x1, y1 = bounds
+        return x0 <= ix <= x1 and y0 <= iy <= y1
+
+    def _set_cursor(self, cursor):
+        if self.canvas.cget("cursor") != cursor:
+            self.canvas.config(cursor=cursor)
 
     def _on_mouse_move(self, event):
         ix, iy = self._canvas_to_image(event.x, event.y)
@@ -631,73 +797,125 @@ class CanvasEditor(ttk.Frame):
         else:
             self.on_cursor(None, None)
 
+        # Hover cursor: resize arrows on the canvas handles, move arrows over a selection (Select/Move tools)
+        if self._space_pan_active or self._gesture:
+            return
+        handle = self._handle_at(event)
+        if handle:
+            self._set_cursor(HANDLE_CURSORS[handle])
+        elif self.tool in (ToolType.SELECTION, ToolType.MOVE) and self._over_selection(ix, iy):
+            self._set_cursor(MOVE_CURSOR)
+        else:
+            self._set_cursor(DEFAULT_CURSOR)
+
+    def _new_stroke_layer(self):
+        return Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
+
+    def _start_moving_selection(self, ix, iy) -> bool:
+        """Begin dragging the selection if (ix, iy) is on it; lifts the pixels into a floating selection."""
+        if not self._over_selection(ix, iy):
+            return False
+        if self.sel_floating is None:
+            layer = self.layers[self.active_layer]
+            x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
+            self.sel_floating = layer.crop((x0, y0, x1 + 1, y1 + 1))
+            ImageDraw.Draw(layer).rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+            self.sel_offset = (x0, y0)
+            self.sel_rect = (x0, y0, x1, y1)
+            self._gesture_changed = True
+            self._invalidate()
+        self._moving_selection = True
+        return True
+
     def _on_mouse_down(self, event):
+        self._gesture = False
+        self._moving_selection = False
+        self._resize_handle = None
         if not self.layers:
             return
 
+        if time.monotonic() - self._window_resized_at < RESIZE_CLICK_GUARD:
+            return  # click left over from a title-bar double-click (see RESIZE_CLICK_GUARD)
+
         if self._space_pan_active:
             self.canvas.scan_mark(event.x, event.y)
+            return
+
+        handle = self._handle_at(event)
+        if handle:
+            self._resize_handle = handle
+            self._resize_target = (self.width(), self.height())
+            self._gesture = True
             return
 
         ix, iy = self._canvas_to_image(event.x, event.y)
         if not (0 <= ix < self.width() and 0 <= iy < self.height()):
             return
 
-        # REMOVED self._push_state() from here
-        
-        # Track that a drawing action has started (excluding tools that don't draw)
-        if self.tool not in (ToolType.TEXT, ToolType.EYEDROPPER):
-            self.is_drawing = True
+        self._gesture = True
+        self._gesture_changed = False
+        self.last_pos = (ix, iy)
+        layer = self.layers[self.active_layer]
 
         if self.tool == ToolType.PENCIL:
-            self._draw_point(ix, iy, self.color)
+            self._stroke = self._new_stroke_layer()
+            draw_brush_line(self._stroke, (ix, iy), (ix, iy), self.color, self.brush_size)
         elif self.tool == ToolType.ERASER:
-            self._draw_point(ix, iy, (0, 0, 0, 0))
+            draw_brush_line(layer, (ix, iy), (ix, iy), (0, 0, 0, 0), self.brush_size)
+            self._gesture_changed = True
+            self._invalidate()
         elif self.tool == ToolType.EYEDROPPER:
-            comp = self._get_composite_with_preview() or self.get_composite()
-            if comp:
-                try:
-                    # Explicitly lock the coordinates to target pixel integers
-                    cx = max(0, min(int(ix), comp.width - 1))
-                    cy = max(0, min(int(iy), comp.height - 1))
-                    r, g, b, a = comp.getpixel((cx, cy))
-                    self.set_color((r, g, b, a))
-                except Exception as e:
-                    print(f"Eyedropper sample failed: {e}")
+            sample = self._render_region((ix, iy, ix + 1, iy + 1)).getpixel((0, 0))
+            self.set_color(sample, keep_alpha=False)
         elif self.tool == ToolType.FILL:
-            flood_fill(self.layers[self.active_layer], (ix, iy), self.color, tolerance=self.fill_tolerance)
+            self._gesture_changed = flood_fill(layer, (ix, iy), self.color, tolerance=self.fill_tolerance)
+            self._invalidate()
         elif self.tool == ToolType.MAGIC_ERASER:
-            r, g, b, a = self.layers[self.active_layer].getpixel((ix, iy))
-            flood_fill(self.layers[self.active_layer], (ix, iy), (r, g, b, 0), tolerance=self.fill_tolerance)
+            self._gesture_changed = erase_region(layer, (ix, iy), tolerance=self.fill_tolerance)
+            self._invalidate()
         elif self.tool == ToolType.SELECTION:
-            # Deselect if clicking on a new area without dragging
-            self.sel_active = True
-            self.sel_start = (ix, iy)
-            self.sel_rect = None  # Don't create a 1x1 box yet; wait for drag
+            # Like Paint: dragging on the selection moves it; anywhere else starts a new selection
+            if not self._start_moving_selection(ix, iy):
+                self._commit_floating_selection()
+                self.sel_active = True
+                self.sel_start = (ix, iy)
+                self.sel_rect = None  # created on drag; a plain click clears the selection
         elif self.tool == ToolType.MOVE:
-            if self.sel_floating is None and self.sel_rect and self._point_in_rect((ix, iy), self.sel_rect):
-                x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
-                box = (x0, y0, x1, y1)
-                self.sel_floating = self.layers[self.active_layer].crop(box)
-                draw = ImageDraw.Draw(self.layers[self.active_layer], "RGBA")
-                draw.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
-                self.sel_offset = (x0, y0)
-                self.sel_rect = (x0, y0, x1, y1)
-        elif self.tool in (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE):
+            # A floating selection follows the drag from anywhere; otherwise start on the selection
+            if self.sel_floating is not None:
+                self._moving_selection = True
+            else:
+                self._start_moving_selection(ix, iy)
+        elif self.tool in SHAPE_TOOLS:
             self.shape_start = (ix, iy)
-            self.preview_image = Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
+            self._update_shape_preview(self.shape_start, (ix, iy))
         elif self.tool == ToolType.TEXT:
-            txt = simpledialog.askstring("Text", "Enter text:")
+            self._gesture = False
+            txt = simpledialog.askstring("Text", "Enter text:", parent=self)
             if txt:
-                try:
-                    sz = simpledialog.askinteger("Text size", "Font size (px):", initialvalue=16, minvalue=6, maxvalue=512)
-                except Exception:
-                    sz = 16
-                self._draw_text(ix, iy, txt, sz)
+                sz = simpledialog.askinteger("Text size", "Font size (px):", initialvalue=16,
+                                             minvalue=6, maxvalue=512, parent=self)
+                if sz:
+                    self._draw_text(ix, iy, txt, sz)
+            return
 
-        self.last_pos = (ix, iy)
-        self._mark_dirty()
         self._refresh_display()
+
+    def _drag_resize_handle(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        w, h = self.width(), self.height()
+        if self._resize_handle in ("e", "se"):
+            w = clamp(round(x / self.zoom), 1, MAX_CANVAS_SIDE)
+        if self._resize_handle in ("s", "se"):
+            h = clamp(round(y / self.zoom), 1, MAX_CANVAS_SIDE)
+        self._resize_target = (w, h)
+        self.canvas.delete("resize_outline")
+        self.canvas.create_rectangle(
+            0, 0, w * self.zoom, h * self.zoom,
+            outline="#00c8ff", dash=(4, 3), width=1, tags="resize_outline",
+        )
+        self.on_status(f"Canvas: {self.width()}x{self.height()} \u2192 {w}x{h}")
 
     def _on_mouse_drag(self, event):
         if not self.layers:
@@ -705,180 +923,186 @@ class CanvasEditor(ttk.Frame):
         if self._space_pan_active:
             self.canvas.scan_dragto(event.x, event.y, gain=1)
             return
+        if not self._gesture:
+            return
+        if self._resize_handle:
+            self._drag_resize_handle(event)
+            return
 
         ix, iy = self._canvas_to_image(event.x, event.y)
-        ix = clamp(ix, 0, max(1, self.width()) - 1)
-        iy = clamp(iy, 0, max(1, self.height()) - 1)
+        ix = clamp(ix, 0, self.width() - 1)
+        iy = clamp(iy, 0, self.height() - 1)
+        if (ix, iy) == self.last_pos:
+            return
 
-        if self.tool == ToolType.PENCIL:
-            draw_brush_line(self.layers[self.active_layer], self.last_pos, (ix, iy), self.color, self.brush_size)
-        elif self.tool == ToolType.ERASER:
-            draw_brush_line(self.layers[self.active_layer], self.last_pos, (ix, iy), (0, 0, 0, 0), self.brush_size)
-        elif self.tool == ToolType.SELECTION and self.sel_active:
-            # Only start the rectangle once the mouse has moved from the start point
-            if self.sel_start:
-                x0, y0 = self.sel_start
-                self.sel_rect = (x0, y0, ix, iy)
-        elif self.tool == ToolType.MOVE and self.sel_floating is not None:
+        if self._moving_selection and self.sel_floating is not None:
             dx = ix - self.last_pos[0]
             dy = iy - self.last_pos[1]
-            self.sel_offset = (self.sel_offset[0] + dx, self.sel_offset[1] + dy)
-
-            # Keep the visible selection box aligned with the floating selection
-            x0, y0 = self.sel_offset
-            x1 = x0 + self.sel_floating.width
-            y1 = y0 + self.sel_floating.height
-            self.sel_rect = (x0, y0, x1, y1)
-        elif self.tool in (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE) and self.shape_start:
+            ox, oy = self.sel_offset[0] + dx, self.sel_offset[1] + dy
+            self.sel_offset = (ox, oy)
+            self.sel_rect = (ox, oy, ox + self.sel_floating.width - 1, oy + self.sel_floating.height - 1)
+            self._gesture_changed = True
+        elif self.tool == ToolType.PENCIL and self._stroke is not None:
+            draw_brush_line(self._stroke, self.last_pos, (ix, iy), self.color, self.brush_size)
+        elif self.tool == ToolType.ERASER:
+            draw_brush_line(self.layers[self.active_layer], self.last_pos, (ix, iy), (0, 0, 0, 0), self.brush_size)
+            self._gesture_changed = True
+            self._invalidate()
+        elif self.tool == ToolType.SELECTION and self.sel_start:
+            x0, y0 = self.sel_start
+            self.sel_rect = self._norm_rect((x0, y0, ix, iy))
+        elif self.tool in SHAPE_TOOLS and self.shape_start:
             self._update_shape_preview(self.shape_start, (ix, iy))
 
         self.last_pos = (ix, iy)
-        self._mark_dirty()
         self._refresh_display()
 
     def _on_mouse_up(self, event):
-        if not self.layers:
+        if not self.layers or not self._gesture:
             return
-        
-        # If we clicked but never dragged (sel_rect is still None), clear selection
-        if self.tool == ToolType.SELECTION and self.sel_active and self.sel_rect is None:
-            self.clear_selection()
-            
-        if self.tool in (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE) and self.shape_start:
-            self._commit_shape(self.shape_start, self.last_pos)
+        self._gesture = False
+
+        if self._resize_handle:
+            self._resize_handle = None
+            self.canvas.delete("resize_outline")
+            target, self._resize_target = self._resize_target, None
+            if target and not self.resize_canvas(*target):
+                self.on_status(f"Canvas: {self.width()}x{self.height()}")
+            self._on_mouse_move(event)  # refresh the hover cursor
+            return
+
+        if self._moving_selection:
+            self._moving_selection = False
+        elif self.tool == ToolType.SELECTION:
+            if self.sel_rect is None:
+                self.clear_selection()
+            else:
+                x0, y0, x1, y1 = self.sel_rect
+                self.on_status(f"Selected {x1 - x0 + 1}x{y1 - y0 + 1}")
+
+        if self.tool == ToolType.PENCIL or self.tool in SHAPE_TOOLS:
+            if self._stroke is not None:
+                self.layers[self.active_layer].alpha_composite(self._stroke)
+                self._stroke = None
+                self._gesture_changed = True
+                if self.tool in SHAPE_TOOLS:
+                    self.on_status({
+                        ToolType.SHAPE_LINE: "Line drawn",
+                        ToolType.SHAPE_RECT: "Rectangle drawn",
+                        ToolType.SHAPE_ELLIPSE: "Ellipse drawn",
+                    }[self.tool])
             self.shape_start = None
-            self.preview_image = None
-            
-        # ADD THIS BLOCK to save the state AFTER the stroke is finished
-        if getattr(self, "is_drawing", False):
+
+        if self._gesture_changed:
+            self._gesture_changed = False
+            self._mark_dirty()
             self._push_state()
-            self.is_drawing = False
-            
-        self._mark_dirty()
+
+        if self.tool == ToolType.EYEDROPPER:
+            # Like Paint: after picking a color, go back to the tool used before the Eyedropper
+            self.set_tool(self._tool_before_eyedropper or ToolType.PENCIL)
+
         self._refresh_display()
+        self._on_mouse_move(event)  # refresh the hover cursor
 
     def _on_mouse_wheel(self, event):
         ctrl = (event.state & 0x4) != 0
         shift = (event.state & 0x1) != 0
+        num = getattr(event, "num", 0)
+        delta_attr = getattr(event, "delta", 0)
 
         if not ctrl:
-            # Check if Shift is held OR if horizontal scroll buttons (6/7) are triggered
-            if shift or getattr(event, "num", 0) in (6, 7):
-                if hasattr(event, "delta") and event.delta != 0:
-                    dx = -1 if event.delta > 0 else 1
-                    self.canvas.xview_scroll(dx, "units")
-                else:
-                    if getattr(event, "num", 0) in (4, 6):
-                        self.canvas.xview_scroll(-1, "units")
-                    elif getattr(event, "num", 0) in (5, 7):
-                        self.canvas.xview_scroll(1, "units")
+            if shift or num in (6, 7):
+                if delta_attr:
+                    self.canvas.xview_scroll(-1 if delta_attr > 0 else 1, "units")
+                elif num in (4, 6):
+                    self.canvas.xview_scroll(-1, "units")
+                elif num in (5, 7):
+                    self.canvas.xview_scroll(1, "units")
             else:
-                if hasattr(event, "delta") and event.delta != 0:
-                    dy = -1 if event.delta > 0 else 1
-                    self.canvas.yview_scroll(dy, "units")
-                else:
-                    if getattr(event, "num", 0) == 4:
-                        self.canvas.yview_scroll(-1, "units")
-                    elif getattr(event, "num", 0) == 5:
-                        self.canvas.yview_scroll(1, "units")
+                if delta_attr:
+                    self.canvas.yview_scroll(-1 if delta_attr > 0 else 1, "units")
+                elif num == 4:
+                    self.canvas.yview_scroll(-1, "units")
+                elif num == 5:
+                    self.canvas.yview_scroll(1, "units")
             return
-            
-        delta = 0
-        if hasattr(event, "delta") and event.delta != 0:
-            delta = 1 if event.delta > 0 else -1
+
+        if delta_attr:
+            delta = 1 if delta_attr > 0 else -1
         else:
-            if getattr(event, "num", 0) == 4:
-                delta = 1
-            elif getattr(event, "num", 0) == 5:
-                delta = -1
-                
-        if delta != 0:
-            new_zoom = clamp(self.zoom + delta, 1, 16)
-            if new_zoom != self.zoom:
-                cx = self.canvas.canvasx(event.x)
-                cy = self.canvas.canvasy(event.y)
-                old_zoom = self.zoom
+            delta = 1 if num == 4 else (-1 if num == 5 else 0)
+        if delta == 0:
+            return
 
-                # Update the zoom level and notify listeners WITHOUT painting yet.
-                # We paint a single time, after the view has been repositioned, so
-                # the user never sees an intermediate frame. The previous code set
-                # the zoom (one render at the OLD scroll position) and then moved
-                # the view 1ms later via after() (a second render) -- those two
-                # frames were the flicker.
-                self.zoom = new_zoom
-                self.on_status(f"Zoom: {self.zoom}x")
-                self.on_zoom_change(self.zoom)
+        new_zoom = clamp(self.zoom + delta, 1, 16)
+        if new_zoom == self.zoom:
+            return
 
-                scale = new_zoom / old_zoom
-                new_cx = cx * scale
-                new_cy = cy * scale
+        cx = self.canvas.canvasx(event.x)
+        cy = self.canvas.canvasy(event.y)
+        old_zoom = self.zoom
 
-                # Compute the new virtual bounds mathematically (bbox is cropped now)
-                total_w = self.width() * new_zoom
-                total_h = self.height() * new_zoom
-                cw = max(1, self.canvas.winfo_width())
-                ch = max(1, self.canvas.winfo_height())
-                sr_w = max(total_w, cw)
-                sr_h = max(total_h, ch)
+        # Update the zoom without painting; we paint once after repositioning
+        # the view so no intermediate frame (flicker) is shown.
+        self.zoom = new_zoom
+        self.on_status(f"Zoom: {self.zoom}x")
+        self.on_zoom_change(self.zoom)
 
-                # Reposition everything in one synchronous pass. We hold the refresh
-                # lock so the xscrollcommand/yscrollcommand callbacks fired by the
-                # moveto calls don't each trigger their own render; then we paint the
-                # final, settled view exactly once. Because no control returns to the
-                # event loop in between, Tkinter does a single redraw -> no flicker.
-                self._is_refreshing = True
-                try:
-                    self.canvas.config(scrollregion=(0, 0, sr_w, sr_h))
-                    if total_w > cw:
-                        self.canvas.xview_moveto((new_cx - event.x) / sr_w)
-                    if total_h > ch:
-                        self.canvas.yview_moveto((new_cy - event.y) / sr_h)
-                finally:
-                    self._is_refreshing = False
+        scale = new_zoom / old_zoom
+        new_cx = cx * scale
+        new_cy = cy * scale
 
-                self._refresh_display()
+        total_w = self.width() * new_zoom + self._handle_pad
+        total_h = self.height() * new_zoom + self._handle_pad
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        sr_w = max(total_w, cw)
+        sr_h = max(total_h, ch)
+
+        # Hold the refresh lock so the scroll callbacks fired by moveto don't
+        # each render; then render the settled view once.
+        self._is_refreshing = True
+        try:
+            self.canvas.config(scrollregion=(0, 0, sr_w, sr_h))
+            if total_w > cw:
+                self.canvas.xview_moveto((new_cx - event.x) / sr_w)
+            if total_h > ch:
+                self.canvas.yview_moveto((new_cy - event.y) / sr_h)
+        finally:
+            self._is_refreshing = False
+
+        self._refresh_display()
 
     # ---------- Drawing helpers ----------
-    def _draw_point(self, x, y, color):
-        if not (0 <= x < self.width() and 0 <= y < self.height()):
-            return
-        draw = ImageDraw.Draw(self.layers[self.active_layer], "RGBA")
-        half = self.brush_size // 2
-        
-        if self.brush_size <= 1:
-            draw.point((x, y), fill=color)
-        else:
-            # Strict integer pixel bounding box configuration
-            bbox = [x - half, y - half, x + half, y + half]
-            draw.ellipse(bbox, fill=color)
-
     def _draw_text(self, x, y, text, size_px):
-        self._push_state()
-        draw = ImageDraw.Draw(self.layers[self.active_layer], "RGBA")
-        
         font = None
-        # Check common cross-platform font fallbacks
         for font_name in ["arial.ttf", "calibri.ttf", "Helvetica.ttf", "DejaVuSans.ttf"]:
             try:
                 font = ImageFont.truetype(font_name, size_px)
                 break
             except IOError:
                 continue
-                
         if font is None:
             font = ImageFont.load_default()
-            
-        draw.text((x, y), text, fill=self.color, font=font)
+
+        # Draw on a separate layer, then blend, so anti-aliased edges and alpha blend correctly
+        overlay = self._new_stroke_layer()
+        ImageDraw.Draw(overlay).text((x, y), text, fill=self.color, font=font)
+        self._commit_floating_selection()
+        self.layers[self.active_layer].alpha_composite(overlay)
         self._mark_dirty()
+        self._push_state()
         self._refresh_display()
         self.on_status("Text added")
 
     def _point_in_rect(self, pt, rect):
         x0, y0, x1, y1 = self._norm_rect(rect)
         x, y = pt
-        return x0 <= x < x1 and y0 <= y < y1
+        return x0 <= x <= x1 and y0 <= y <= y1
 
-    def _norm_rect(self, rect):
+    @staticmethod
+    def _norm_rect(rect):
         x0, y0, x1, y1 = rect
         if x0 > x1:
             x0, x1 = x1, x0
@@ -887,61 +1111,28 @@ class CanvasEditor(ttk.Frame):
         return x0, y0, x1, y1
 
     def _commit_floating_selection(self):
+        """Drop a floating selection onto the active layer. Not recorded in history: the
+        last snapshot already holds the floating selection, which looks the same."""
         if self.sel_floating is None:
             return
-        self.layers[self.active_layer].alpha_composite(self.sel_floating, self.sel_offset)
-        self.sel_floating = None
-        self.sel_rect = None
-        self.sel_active = False
+        _composite_at(self.layers[self.active_layer], self.sel_floating, *self.sel_offset)
+        self._reset_selection()
         self._mark_dirty()
         self._refresh_display()
-        self.on_status("Selection moved")
+        self.on_status("Selection placed")
 
     def _update_shape_preview(self, start, end):
-        self.preview_image = Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(self.preview_image, "RGBA")
-
-        # Normalize the coordinates instantly to allow multi-directional drawing
+        self._stroke = self._new_stroke_layer()
+        draw = ImageDraw.Draw(self._stroke)
         x0, y0, x1, y1 = self._norm_rect((start[0], start[1], end[0], end[1]))
-
+        width = self.brush_size
+        fill = self.color if self.shape_fill else None
         if self.tool == ToolType.SHAPE_LINE:
-            # Lines don't require sorting, use original track points
-            draw.line([start[0], start[1], end[0], end[1]], fill=self.color, width=self.brush_size)
+            draw.line([start[0], start[1], end[0], end[1]], fill=self.color, width=width)
         elif self.tool == ToolType.SHAPE_RECT:
-            if self.shape_fill:
-                draw.rectangle([x0, y0, x1, y1], fill=self.color, outline=self.color, width=self.brush_size)
-            else:
-                draw.rectangle([x0, y0, x1, y1], outline=self.color, width=self.brush_size)
+            draw.rectangle([x0, y0, x1, y1], fill=fill, outline=self.color, width=width)
         elif self.tool == ToolType.SHAPE_ELLIPSE:
-            if self.shape_fill:
-                draw.ellipse([x0, y0, x1, y1], fill=self.color, outline=self.color, width=self.brush_size)
-            else:
-                draw.ellipse([x0, y0, x1, y1], outline=self.color, width=self.brush_size)
-
-    def _commit_shape(self, start, end):
-        draw = ImageDraw.Draw(self.layers[self.active_layer], "RGBA")
-
-        # Normalize coordinates before final commitment to the layer
-        x0, y0, x1, y1 = self._norm_rect((start[0], start[1], end[0], end[1]))
-
-        if self.tool == ToolType.SHAPE_LINE:
-            draw.line([start[0], start[1], end[0], end[1]], fill=self.color, width=self.brush_size)
-            self.on_status("Line drawn")
-        elif self.tool == ToolType.SHAPE_RECT:
-            if self.shape_fill:
-                draw.rectangle([x0, y0, x1, y1], fill=self.color, outline=self.color, width=self.brush_size)
-                self.on_status("Filled rectangle drawn")
-            else:
-                draw.rectangle([x0, y0, x1, y1], outline=self.color, width=self.brush_size)
-                self.on_status("Rectangle drawn")
-        elif self.tool == ToolType.SHAPE_ELLIPSE:
-            if self.shape_fill:
-                draw.ellipse([x0, y0, x1, y1], fill=self.color, outline=self.color, width=self.brush_size)
-                self.on_status("Filled ellipse drawn")
-            else:
-                draw.ellipse([x0, y0, x1, y1], outline=self.color, width=self.brush_size)
-                self.on_status("Ellipse drawn")
-        self._mark_dirty()
+            draw.ellipse([x0, y0, x1, y1], fill=fill, outline=self.color, width=width)
 
     # ---------- Undo / Redo ----------
     def _push_state(self):
@@ -950,7 +1141,9 @@ class CanvasEditor(ttk.Frame):
             "visible": list(self.layer_visible),
             "names": list(self.layer_names),
             "active": self.active_layer,
-            "selection": (self.sel_active, self.sel_rect, self.sel_floating.copy() if self.sel_floating else None, self.sel_offset),
+            "selection": (self.sel_active, self.sel_rect,
+                          self.sel_floating.copy() if self.sel_floating is not None else None,
+                          self.sel_offset),
         }
         self.history.push(snapshot)
 
@@ -962,8 +1155,11 @@ class CanvasEditor(ttk.Frame):
         s_active, s_rect, s_float, s_off = snapshot["selection"]
         self.sel_active = s_active
         self.sel_rect = s_rect
-        self.sel_floating = s_float.copy() if s_float else None
+        self.sel_floating = s_float.copy() if s_float is not None else None
         self.sel_offset = s_off
+        self._stroke = None
+        self._gesture = False
+        self.shape_start = None
         self._mark_dirty()
         self._refresh_display()
         self.on_layers_changed()
@@ -974,109 +1170,78 @@ class CanvasEditor(ttk.Frame):
         if snap is not None:
             self._restore_state(snap)
             self.on_status("Undo")
+        else:
+            self.on_status("Nothing to undo")
 
     def redo(self):
         snap = self.history.redo()
         if snap is not None:
             self._restore_state(snap)
             self.on_status("Redo")
-
-    # ---------- BG transparency ----------
-    def make_background_transparent(self):
-        if not self.layers:
-            return
-        img = self.layers[self.active_layer]
-        corners = [(0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)]
-        samples = [img.getpixel(c) for c in corners]
-        target = max(set(samples), key=samples.count)
-        px = img.load()
-        self._push_state()
-        for y in range(img.height):
-            for x in range(img.width):
-                if px[x, y][:3] == target[:3]:
-                    px[x, y] = (px[x, y][0], px[x, y][1], px[x, y][2], 0)
-        self._mark_dirty()
-        self._refresh_display()
-        self.on_status("Background made transparent")
+        else:
+            self.on_status("Nothing to redo")
 
     # ---------- Rendering ----------
     def _compose_display_image(self, ix0=0, iy0=0, ix1=None, iy1=None):
         if not self.layers:
             return None
-        comp = self._get_composite_with_preview()
-        if comp is None:
-            return None
-
-        # 1. Handle or initialize the background checkerboard cache
-        if self._bg_cache is None or self._bg_cache.size != comp.size:
-            self._bg_cache = create_checkerboard((comp.width, comp.height), square_size=8).convert("RGBA")
-            
-        composed = Image.alpha_composite(self._bg_cache, comp)
-
-        # 2. Crop to the active visible viewport
-        if ix1 is None: ix1 = comp.width
-        if iy1 is None: iy1 = comp.height
-        
-        ix0 = max(0, min(ix0, comp.width))
-        iy0 = max(0, min(iy0, comp.height))
-        ix1 = max(0, min(ix1, comp.width))
-        iy1 = max(0, min(iy1, comp.height))
-        
+        w, h = self.width(), self.height()
+        if ix1 is None:
+            ix1 = w
+        if iy1 is None:
+            iy1 = h
+        ix0 = max(0, min(ix0, w))
+        iy0 = max(0, min(iy0, h))
+        ix1 = max(0, min(ix1, w))
+        iy1 = max(0, min(iy1, h))
         if ix0 >= ix1 or iy0 >= iy1:
             return Image.new("RGBA", (1, 1), (0, 0, 0, 0))
-            
-        cropped = composed.crop((ix0, iy0, ix1, iy1))
-        
-        # 3. Scale only the small cropped chunk
-        if self.zoom != 1:
-            scaled = cropped.resize((cropped.width * self.zoom, cropped.height * self.zoom), Image.NEAREST)
-        else:
-            scaled = cropped
-            
-        # 4. Apply the Selection Marquee on top of the scaled chunk
+
+        box = (ix0, iy0, ix1, iy1)
+
+        # Composite only the visible region over the checkerboard
+        if self._bg_cache is None or self._bg_cache.size != (w, h):
+            self._bg_cache = create_checkerboard((w, h), square_size=8).convert("RGBA")
+        composed = self._bg_cache.crop(box)
+        composed.alpha_composite(self._render_region(box))
+
+        z = self.zoom
+        scaled = composed.resize((composed.width * z, composed.height * z), Image.NEAREST) if z != 1 else composed
+
         draw = ImageDraw.Draw(scaled)
-        if self.sel_active:
-            if self.sel_floating is not None:
-                sx0, sy0 = self.sel_offset
-                sx1 = sx0 + self.sel_floating.width
-                sy1 = sy0 + self.sel_floating.height
-            elif self.sel_rect:
-                sx0, sy0, sx1, sy1 = self._norm_rect(self.sel_rect)
-            else:
-                sx0 = sy0 = sx1 = sy1 = None
 
-            if sx0 is not None:
-                # Map global unscaled coordinates to local cropped & scaled coordinates
-                rx0 = (sx0 - ix0) * self.zoom
-                ry0 = (sy0 - iy0) * self.zoom
-                rx1 = (sx1 - ix0 + 1) * self.zoom
-                ry1 = (sy1 - iy0 + 1) * self.zoom
-                draw.rectangle([rx0, ry0, rx1, ry1], outline=(0, 200, 255, 255), width=1)
+        # Selection marquee around the inclusive pixel bounds
+        bounds = self._sel_bounds() if self.sel_active or self.sel_floating is not None else None
+        if bounds is not None:
+            sx0, sy0, sx1, sy1 = bounds
+            rx0 = (sx0 - ix0) * z
+            ry0 = (sy0 - iy0) * z
+            rx1 = (sx1 - ix0 + 1) * z - 1
+            ry1 = (sy1 - iy0 + 1) * z - 1
+            draw.rectangle([rx0, ry0, rx1, ry1], outline=(0, 200, 255, 255), width=1)
 
-        # 5. Lay down the guide grid lines safely
-        if self.show_grid and self.zoom >= 4:
-            w, h = scaled.size
-            for x in range(0, w, self.zoom):
-                draw.line([(x, 0), (x, h)], fill=(0, 0, 0, 40))
-            for y in range(0, h, self.zoom):
-                draw.line([(0, y), (w, y)], fill=(0, 0, 0, 40))
-                
+        if self.show_grid and z >= 4:
+            sw, sh = scaled.size
+            for x in range(0, sw, z):
+                draw.line([(x, 0), (x, sh)], fill=(0, 0, 0, 40))
+            for y in range(0, sh, z):
+                draw.line([(0, y), (sw, y)], fill=(0, 0, 0, 40))
+
         return scaled
 
     def _refresh_display(self):
         # Prevent recursive calls caused by config(scrollregion=...)
-        if getattr(self, "_is_refreshing", False):
+        if self._is_refreshing:
             return
         self._is_refreshing = True
-        
+
         try:
             if not self.layers:
                 return
 
-            comp_w = self.width()
-            comp_h = self.height()
-            total_w = comp_w * self.zoom
-            total_h = comp_h * self.zoom
+            # Leave a margin right/below the image for the canvas-size handles
+            total_w = self.width() * self.zoom + self._handle_pad
+            total_h = self.height() * self.zoom + self._handle_pad
 
             cw = max(1, self.canvas.winfo_width())
             ch = max(1, self.canvas.winfo_height())
@@ -1084,7 +1249,7 @@ class CanvasEditor(ttk.Frame):
             sr_w = max(total_w, cw)
             sr_h = max(total_h, ch)
 
-            # 1. Update the scroll bounds ONLY if they actually changed to prevent event flooding
+            # Update the scroll bounds only if they changed, to avoid event flooding
             current_sr = self.canvas.cget("scrollregion")
             needs_sr_update = True
             if current_sr:
@@ -1093,23 +1258,18 @@ class CanvasEditor(ttk.Frame):
                         needs_sr_update = False
                 except Exception:
                     pass
-            
             if needs_sr_update:
                 self.canvas.config(scrollregion=(0, 0, sr_w, sr_h))
 
-            # Get the visible viewport in scaled pixels
+            # Visible viewport in scaled pixels
             vx0 = max(0, int(self.canvas.canvasx(0)))
             vy0 = max(0, int(self.canvas.canvasy(0)))
             vx1 = vx0 + cw
             vy1 = vy0 + ch
 
-            # Convert to unscaled image bounds. We render a margin BEYOND the
-            # visible viewport ("overscan") so that a small scroll delta -- whether
-            # from panning or from the view shift during a zoom step -- never leaves
-            # un-painted canvas at the edges before the next refresh catches up.
-            # The margin is a fixed number of screen pixels, so at high zoom it is
-            # only a pixel or two of source image: the crop stays cheap.
-            margin = (48 // self.zoom) + 2  # ~48 screen px of cushion, in image px
+            # Render ~48 screen px beyond the viewport so small scroll/zoom
+            # shifts never show unpainted edges before the next refresh.
+            margin = (48 // self.zoom) + 2
             ix0 = max(0, vx0 // self.zoom - margin)
             iy0 = max(0, vy0 // self.zoom - margin)
             ix1 = (vx1 // self.zoom) + margin + 1
@@ -1121,19 +1281,26 @@ class CanvasEditor(ttk.Frame):
 
             self._display_image = ImageTk.PhotoImage(composed)
 
-            # Map the unscaled start coordinates back to scaled canvas coordinates
             anchor_x = ix0 * self.zoom
             anchor_y = iy0 * self.zoom
 
-            if getattr(self, "_canvas_image_id", None) is None:
+            if self._canvas_image_id is None:
                 self._canvas_image_id = self.canvas.create_image(anchor_x, anchor_y, image=self._display_image, anchor="nw")
             else:
                 self.canvas.itemconfig(self._canvas_image_id, image=self._display_image)
                 self.canvas.coords(self._canvas_image_id, anchor_x, anchor_y)
-                
-            # Note: xview_moveto(0) and yview_moveto(0) were completely removed here 
-            # to fix the infinite event queue lockup. Tkinter automatically pins 
-            # undersized canvases to 0,0 based on the scrollregion anyway.
-                
+
+            self._draw_handles()
         finally:
             self._is_refreshing = False
+
+    def _draw_handles(self):
+        """Small squares on the right edge, bottom edge and corner for resizing the canvas (like Paint)."""
+        for name, box in self._handle_boxes().items():
+            tag = f"handle_{name}"
+            if self.canvas.find_withtag(tag):
+                self.canvas.coords(tag, *box)
+            else:
+                self.canvas.create_rectangle(*box, fill="#ffffff", outline="#3c3c3c", width=1, tags=("handle", tag))
+        self.canvas.tag_raise("handle")
+        self.canvas.tag_raise("resize_outline")
