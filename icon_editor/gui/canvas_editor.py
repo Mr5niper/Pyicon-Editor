@@ -38,9 +38,9 @@ DEFAULT_CURSOR = "cross"
 MOVE_CURSOR = "fleur"
 
 
-def _paste_at(dst: Image.Image, src: Image.Image, x: int, y: int):
-    """Replace dst's pixels with src at (x, y), alpha included (no blending), clipping
-    anything outside dst (x/y may be negative)."""
+def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
+    """alpha_composite src onto dst at (x, y), clipping anything outside dst (x/y may be
+    negative). Transparent parts of src leave dst's pixels showing."""
     sx0 = max(0, -x)
     sy0 = max(0, -y)
     dx = max(0, x)
@@ -49,7 +49,7 @@ def _paste_at(dst: Image.Image, src: Image.Image, x: int, y: int):
     h = min(src.height - sy0, dst.height - dy)
     if w <= 0 or h <= 0:
         return
-    dst.paste(src.crop((sx0, sy0, sx0 + w, sy0 + h)), (dx, dy))
+    dst.alpha_composite(src, dest=(dx, dy), source=(sx0, sy0, sx0 + w, sy0 + h))
 
 
 def _read_png_from_os_clipboard() -> Image.Image | None:
@@ -230,7 +230,7 @@ class CanvasEditor(ttk.Frame):
             part = ly.crop(box)
             if overlays and i == self.active_layer:
                 if self.sel_floating is not None:
-                    _paste_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
+                    _composite_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
             out.alpha_composite(part)
         return out
 
@@ -1165,7 +1165,7 @@ class CanvasEditor(ttk.Frame):
         last snapshot already holds the floating selection, which looks the same."""
         if self.sel_floating is None:
             return
-        _paste_at(self.layers[self.active_layer], self.sel_floating, *self.sel_offset)
+        _composite_at(self.layers[self.active_layer], self.sel_floating, *self.sel_offset)
         self._reset_selection()
         self._mark_dirty()
         self._refresh_display()
