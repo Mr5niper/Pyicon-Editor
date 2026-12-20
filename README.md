@@ -14,17 +14,17 @@ A full-featured, cross-platform icon creator and editor written in Python. Creat
 <br>
 **System Theme:**
 <br>
-<img width="1562" height="949" alt="image" src="https://github.com/user-attachments/assets/49a2f8ef-5181-4360-ad24-8e990e26e762" />
+<img width="1559" height="954" alt="image" src="https://github.com/user-attachments/assets/83eb2b7b-80fa-4095-9b25-2ae73dec7c35" />
 <br>
 <br>
 **Light Theme:**
 <br>
-<img width="1562" height="949" alt="image" src="https://github.com/user-attachments/assets/7b7299db-bc29-4357-9b72-4b632622f112" />
+<img width="1560" height="953" alt="image" src="https://github.com/user-attachments/assets/163861ed-c0be-4f64-98ee-637ca9abee0b" />
 <br>
 <br>
 **Dark Theme:**
 <br>
-<img width="1562" height="949" alt="image" src="https://github.com/user-attachments/assets/b90271ca-51e4-4904-b294-f0ccf0f6e0e6" />
+<img width="1560" height="953" alt="image" src="https://github.com/user-attachments/assets/f3b03be4-e2d6-4660-b0dc-ae73980802b8" />
 <br>
 ### 1. File Operations
 - **New** (`Ctrl+N`, File menu): Start a blank transparent canvas, `1–4096` pixels per side (the app starts with `256 x 256`)
