@@ -156,7 +156,6 @@ The editor supports rectangular selection and moving selected pixels as a floati
 ### Clipboard
 - On Windows, `Ctrl+C` puts the selection on the system clipboard as PNG (keeps transparency) and as a bitmap (for older apps such as classic Paint)
 - `Ctrl+V` pastes an image copied in another app, or an image file copied in File Explorer; if the system clipboard has no image, it pastes the last selection copied in the editor. A PNG on the clipboard is used first, so transparency is kept
-- A pasted or moved selection replaces the pixels where it is placed, alpha included (it does not blend)
 
 ---
 

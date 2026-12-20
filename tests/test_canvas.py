@@ -105,16 +105,21 @@ class CanvasEditorTests(unittest.TestCase):
         self.assertEqual(self.ed.sel_floating.getpixel((0, 0)), (0, 0, 255, 100))
         self.assertEqual(self.ed.sel_floating.getpixel((1, 0)), (0, 0, 0, 0))
 
-    def test_placed_paste_keeps_its_alpha(self):
-        self.ed.clipboard_image = Image.new("RGBA", (2, 2), (0, 0, 255, 100))
-        self.ed.sel_floating = self.ed.clipboard_image.copy()
-        self.ed.sel_offset = (3, 3)
-        self.ed.sel_rect = (3, 3, 4, 4)
-        self.ed.sel_active = True
-        self.ed.set_tool(ToolType.PENCIL)  # places the floating selection
+    def test_moved_selection_transparent_parts_show_what_is_under(self):
+        # A transparent layer with a blue dot at (1,1) and a green dot at (7,7)
+        self.ed.load_image(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+        self.layer().putpixel((1, 1), BLUE)
+        self.layer().putpixel((7, 7), (0, 255, 0, 255))
+        self.ed._invalidate()
+        self.drag(ToolType.SELECTION, (0, 0), (2, 2))  # 3x3 box: mostly transparent around the blue dot
+        self.drag(ToolType.SELECTION, (1, 1), (6, 6))  # drag it so its transparent corner sits on the green dot
+        # While dragging: the green dot shows through the transparent part
+        self.assertEqual(self.ed._render_region((0, 0, 10, 10)).getpixel((7, 7)), (0, 255, 0, 255))
+        self.assertEqual(self.ed._render_region((0, 0, 10, 10)).getpixel((6, 6)), BLUE)
+        self.ed.set_tool(ToolType.PENCIL)  # place it
         self.assertIsNone(self.ed.sel_floating)
-        self.assertEqual(self.layer().getpixel((3, 3)), (0, 0, 255, 100))
-        self.assertEqual(self.layer().getpixel((5, 5)), RED)
+        self.assertEqual(self.layer().getpixel((7, 7)), (0, 255, 0, 255))
+        self.assertEqual(self.layer().getpixel((6, 6)), BLUE)
 
     # --- alpha ---
     def test_alpha_zero_fill_makes_transparent(self):
