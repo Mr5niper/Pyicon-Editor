@@ -68,11 +68,10 @@ class CanvasEditor(ttk.Frame):
       a selection from (2,2) to (5,5) covers 4x4 pixels.
     - Every edit is applied first and then recorded with _push_state(), so each
       history entry is the state after an edit (the first is the start state).
-    - Brush strokes and shapes are drawn into a separate stroke layer and
-      alpha-blended onto the active layer when the mouse is released, so a
-      color with alpha < 255 tints what is underneath instead of cutting a hole.
-      Fill does not blend: it replaces the region with the exact color and
-      alpha, so a fill with alpha 0 makes the region transparent.
+    - Painting replaces pixels with the exact color and alpha; nothing is
+      blended, so alpha 0 paints transparency. Brush strokes and shapes are
+      drawn on a copy of the active layer (_stroke) that is shown in its place
+      and becomes the layer when the mouse is released.
     """
 
     def __init__(
@@ -140,7 +139,7 @@ class CanvasEditor(ttk.Frame):
         self._resize_target = None      # (w, h) shown while dragging a handle
         self.last_pos = None
 
-        # In-progress brush stroke or shape, blended onto the active layer on release
+        # Copy of the active layer holding the in-progress brush stroke or shape; replaces the layer on release
         self._stroke: Image.Image | None = None
         self.shape_start = None
         self.clipboard_image = None
@@ -178,10 +177,10 @@ class CanvasEditor(ttk.Frame):
         for i, (ly, vis) in enumerate(zip(self.layers, self.layer_visible)):
             if not vis:
                 continue
+            if overlays and i == self.active_layer and self._stroke is not None:
+                ly = self._stroke  # the active layer with the in-progress stroke drawn on it
             part = ly.crop(box)
             if overlays and i == self.active_layer:
-                if self._stroke is not None:
-                    part.alpha_composite(self._stroke.crop(box))
                 if self.sel_floating is not None:
                     _composite_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
             out.alpha_composite(part)
@@ -812,7 +811,8 @@ class CanvasEditor(ttk.Frame):
             self._set_cursor(DEFAULT_CURSOR)
 
     def _new_stroke_layer(self):
-        return Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
+        """A copy of the active layer to draw the in-progress stroke or shape on."""
+        return self.layers[self.active_layer].copy()
 
     def _start_moving_selection(self, ix, iy) -> bool:
         """Begin dragging the selection if (ix, iy) is on it; lifts the pixels into a floating selection."""
@@ -985,7 +985,7 @@ class CanvasEditor(ttk.Frame):
 
         if self.tool == ToolType.PENCIL or self.tool in SHAPE_TOOLS:
             if self._stroke is not None:
-                self.layers[self.active_layer].alpha_composite(self._stroke)
+                self.layers[self.active_layer] = self._stroke
                 self._stroke = None
                 self._gesture_changed = True
                 if self.tool in SHAPE_TOOLS:
@@ -1089,11 +1089,8 @@ class CanvasEditor(ttk.Frame):
         if font is None:
             font = ImageFont.load_default()
 
-        # Draw on a separate layer, then blend, so anti-aliased edges and alpha blend correctly
-        overlay = self._new_stroke_layer()
-        ImageDraw.Draw(overlay).text((x, y), text, fill=self.color, font=font)
         self._commit_floating_selection()
-        self.layers[self.active_layer].alpha_composite(overlay)
+        ImageDraw.Draw(self.layers[self.active_layer]).text((x, y), text, fill=self.color, font=font)
         self._mark_dirty()
         self._push_state()
         self._refresh_display()
