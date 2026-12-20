@@ -71,6 +71,8 @@ class CanvasEditor(ttk.Frame):
     - Brush strokes and shapes are drawn into a separate stroke layer and
       alpha-blended onto the active layer when the mouse is released, so a
       color with alpha < 255 tints what is underneath instead of cutting a hole.
+      Fill does not blend: it replaces the region with the exact color and
+      alpha, so a fill with alpha 0 makes the region transparent.
     """
 
     def __init__(
