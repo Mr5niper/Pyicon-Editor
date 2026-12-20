@@ -108,6 +108,7 @@ class CanvasEditor(ttk.Frame):
         self._display_image = None
         self._canvas_image_id = None
         self._is_refreshing = False
+        self._last_view = None  # (zoom, tile box) of the last rendered frame
         self.zoom = 4
         self.show_grid = False
 
@@ -281,8 +282,8 @@ class CanvasEditor(ttk.Frame):
         self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         # Link scroll updates to immediately refresh our viewport-cropped image
         self.canvas.configure(
-            xscrollcommand=lambda f, l: (self.hbar.set(f, l), self._refresh_display()),
-            yscrollcommand=lambda f, l: (self.vbar.set(f, l), self._refresh_display())
+            xscrollcommand=lambda f, l: (self.hbar.set(f, l), self._on_view_scrolled()),
+            yscrollcommand=lambda f, l: (self.vbar.set(f, l), self._on_view_scrolled())
         )
 
         self.hbar.grid(row=1, column=0, sticky="ew")
@@ -1229,6 +1230,38 @@ class CanvasEditor(ttk.Frame):
 
         return scaled
 
+    def _view_tile(self, cw, ch):
+        """Image-pixel box to render for the current view (exclusive end)."""
+        # Visible viewport in scaled pixels
+        vx0 = max(0, int(self.canvas.canvasx(0)))
+        vy0 = max(0, int(self.canvas.canvasy(0)))
+        vx1 = vx0 + cw
+        vy1 = vy0 + ch
+
+        # Render ~48 screen px beyond the viewport so small scroll/zoom
+        # shifts never show unpainted edges before the next refresh.
+        margin = (48 // self.zoom) + 2
+        ix0 = max(0, vx0 // self.zoom - margin)
+        iy0 = max(0, vy0 // self.zoom - margin)
+        ix1 = (vx1 // self.zoom) + margin + 1
+        iy1 = (vy1 // self.zoom) + margin + 1
+        return ix0, iy0, ix1, iy1
+
+    def _on_view_scrolled(self):
+        """
+        Scrollbar callback. Tk calls it (once for x, once for y) shortly after
+        any view change, including right after a zoom step that has already
+        been rendered. Render only if the view really moved; edits call
+        _refresh_display directly, so they are never skipped.
+        """
+        if self._is_refreshing or not self.layers:
+            return
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        if (self.zoom, self._view_tile(cw, ch)) == self._last_view:
+            return
+        self._refresh_display()
+
     def _refresh_display(self):
         # Prevent recursive calls caused by config(scrollregion=...)
         if self._is_refreshing:
@@ -1261,19 +1294,8 @@ class CanvasEditor(ttk.Frame):
             if needs_sr_update:
                 self.canvas.config(scrollregion=(0, 0, sr_w, sr_h))
 
-            # Visible viewport in scaled pixels
-            vx0 = max(0, int(self.canvas.canvasx(0)))
-            vy0 = max(0, int(self.canvas.canvasy(0)))
-            vx1 = vx0 + cw
-            vy1 = vy0 + ch
-
-            # Render ~48 screen px beyond the viewport so small scroll/zoom
-            # shifts never show unpainted edges before the next refresh.
-            margin = (48 // self.zoom) + 2
-            ix0 = max(0, vx0 // self.zoom - margin)
-            iy0 = max(0, vy0 // self.zoom - margin)
-            ix1 = (vx1 // self.zoom) + margin + 1
-            iy1 = (vy1 // self.zoom) + margin + 1
+            ix0, iy0, ix1, iy1 = self._view_tile(cw, ch)
+            self._last_view = (self.zoom, (ix0, iy0, ix1, iy1))
 
             composed = self._compose_display_image(ix0, iy0, ix1, iy1)
             if composed is None:
