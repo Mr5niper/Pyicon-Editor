@@ -38,8 +38,9 @@ DEFAULT_CURSOR = "cross"
 MOVE_CURSOR = "fleur"
 
 
-def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
-    """alpha_composite src onto dst at (x, y), clipping anything outside dst (x/y may be negative)."""
+def _paste_at(dst: Image.Image, src: Image.Image, x: int, y: int):
+    """Replace dst's pixels with src at (x, y), alpha included (no blending), clipping
+    anything outside dst (x/y may be negative)."""
     sx0 = max(0, -x)
     sy0 = max(0, -y)
     dx = max(0, x)
@@ -48,7 +49,54 @@ def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
     h = min(src.height - sy0, dst.height - dy)
     if w <= 0 or h <= 0:
         return
-    dst.alpha_composite(src, dest=(dx, dy), source=(sx0, sy0, sx0 + w, sy0 + h))
+    dst.paste(src.crop((sx0, sy0, sx0 + w, sy0 + h)), (dx, dy))
+
+
+def _read_png_from_os_clipboard() -> Image.Image | None:
+    """Return the "PNG" clipboard entry as an RGBA image (keeps alpha), or None.
+    Windows only. Pillow's ImageGrab.grabclipboard() reads the DIB entry, which has no alpha."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    from io import BytesIO
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalSize.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+
+    fmt = user32.RegisterClipboardFormatW("PNG")
+    if not fmt or not user32.IsClipboardFormatAvailable(fmt):
+        return None
+    if not user32.OpenClipboard(0):
+        return None
+    try:
+        handle = user32.GetClipboardData(fmt)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            data = ctypes.string_at(ptr, kernel32.GlobalSize(handle))
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+    try:
+        return Image.open(BytesIO(data)).convert("RGBA")
+    except Exception:
+        return None
 
 
 def _snapshot_bytes(snap) -> int:
@@ -182,7 +230,7 @@ class CanvasEditor(ttk.Frame):
             part = ly.crop(box)
             if overlays and i == self.active_layer:
                 if self.sel_floating is not None:
-                    _composite_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
+                    _paste_at(part, self.sel_floating, self.sel_offset[0] - x0, self.sel_offset[1] - y0)
             out.alpha_composite(part)
         return out
 
@@ -686,10 +734,12 @@ class CanvasEditor(ttk.Frame):
     def paste_selection(self):
         if not self.layers:
             return False
-        # Prefer pixel data (or a copied image file) from the OS clipboard
+        # Prefer pixel data (or a copied image file) from the OS clipboard.
+        # The PNG entry keeps alpha; the DIB that ImageGrab reads does not.
         try:
             from PIL import ImageGrab
-            os_clip = ImageGrab.grabclipboard()
+            png = _read_png_from_os_clipboard()
+            os_clip = png if png is not None else ImageGrab.grabclipboard()
             if isinstance(os_clip, Image.Image):
                 self.clipboard_image = os_clip.convert("RGBA")
             elif isinstance(os_clip, list) and os_clip and isinstance(os_clip[0], str):
@@ -1115,7 +1165,7 @@ class CanvasEditor(ttk.Frame):
         last snapshot already holds the floating selection, which looks the same."""
         if self.sel_floating is None:
             return
-        _composite_at(self.layers[self.active_layer], self.sel_floating, *self.sel_offset)
+        _paste_at(self.layers[self.active_layer], self.sel_floating, *self.sel_offset)
         self._reset_selection()
         self._mark_dirty()
         self._refresh_display()

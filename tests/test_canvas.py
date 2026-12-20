@@ -55,6 +55,13 @@ class CanvasEditorTests(unittest.TestCase):
     def layer(self):
         return self.ed.layers[self.ed.active_layer]
 
+    def paste_app_clipboard(self):
+        """Paste ed.clipboard_image, ignoring whatever is on the OS clipboard."""
+        from unittest import mock
+        with mock.patch("gui.canvas_editor._read_png_from_os_clipboard", return_value=None), \
+                mock.patch("PIL.ImageGrab.grabclipboard", return_value=None):
+            self.ed.paste_selection()
+
     def count(self, img, pred):
         return sum(1 for p in img.getdata() if pred(p))
 
@@ -85,6 +92,29 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed.select_all()
         self.ed.copy_selection()
         self.assertEqual(self.ed.clipboard_image.size, (10, 10))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows clipboard")
+    def test_copy_paste_keeps_alpha(self):
+        self.layer().putpixel((1, 1), (0, 0, 255, 100))
+        self.layer().putpixel((2, 1), (0, 0, 0, 0))
+        self.ed._invalidate()
+        self.drag(ToolType.SELECTION, (1, 1), (2, 2))
+        self.ed.copy_selection()
+        self.ed.clipboard_image = None  # make paste read the OS clipboard
+        self.ed.paste_selection()
+        self.assertEqual(self.ed.sel_floating.getpixel((0, 0)), (0, 0, 255, 100))
+        self.assertEqual(self.ed.sel_floating.getpixel((1, 0)), (0, 0, 0, 0))
+
+    def test_placed_paste_keeps_its_alpha(self):
+        self.ed.clipboard_image = Image.new("RGBA", (2, 2), (0, 0, 255, 100))
+        self.ed.sel_floating = self.ed.clipboard_image.copy()
+        self.ed.sel_offset = (3, 3)
+        self.ed.sel_rect = (3, 3, 4, 4)
+        self.ed.sel_active = True
+        self.ed.set_tool(ToolType.PENCIL)  # places the floating selection
+        self.assertIsNone(self.ed.sel_floating)
+        self.assertEqual(self.layer().getpixel((3, 3)), (0, 0, 255, 100))
+        self.assertEqual(self.layer().getpixel((5, 5)), RED)
 
     # --- alpha ---
     def test_alpha_zero_fill_makes_transparent(self):
@@ -253,13 +283,7 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed.on_tool_change = seen.append
         self.ed.set_tool(ToolType.PENCIL)
         self.ed.clipboard_image = Image.new("RGBA", (2, 2), BLUE)
-        import PIL.ImageGrab
-        orig = PIL.ImageGrab.grabclipboard
-        PIL.ImageGrab.grabclipboard = lambda: None
-        try:
-            self.ed.paste_selection()
-        finally:
-            PIL.ImageGrab.grabclipboard = orig
+        self.paste_app_clipboard()
         self.assertEqual(self.ed.tool, ToolType.SELECTION)
         self.assertEqual(seen[-1], ToolType.SELECTION)
         self.drag(ToolType.SELECTION, (0, 0), (4, 4))  # drag the pasted image
@@ -402,13 +426,7 @@ class CanvasEditorTests(unittest.TestCase):
         self.layer().paste(BLUE, (0, 0, 10, 10))
         self.ed.set_active_layer(0)  # paste onto the bottom layer
         self.ed.clipboard_image = Image.new("RGBA", (2, 2), (0, 255, 0, 255))
-        import PIL.ImageGrab
-        orig = PIL.ImageGrab.grabclipboard
-        PIL.ImageGrab.grabclipboard = lambda: None
-        try:
-            self.ed.paste_selection()
-        finally:
-            PIL.ImageGrab.grabclipboard = orig
+        self.paste_app_clipboard()
         # The top (blue) layer covers the pasted pixels
         self.assertEqual(self.ed._render_region((0, 0, 1, 1)).getpixel((0, 0)), BLUE)
 
