@@ -1,9 +1,9 @@
 # PyIcon Creator & Editor
 
-A full-featured, cross-platform icon creator and editor written in Python. Create, edit, and export multi-resolution Windows `.ico` files and Apple `.icns` files with full alpha transparency. Includes a compact ribbon-style toolbar, drawing tools, shapes, text, layers, zoom/pan, quick actions, selection and move tools, and a robust CLI for automation and batch conversion.
+A full-featured, cross-platform icon creator and editor written in Python. Create, edit, and export multi-resolution Windows `.ico` files and Apple `.icns` files with full alpha transparency. Includes a compact ribbon-style toolbar, drawing tools, shapes, text, layers, canvas resizing, zoom/pan, quick actions, selection and move tools, and a robust CLI for automation and batch conversion.
 
 - **License**: MIT
-- **OS**: Windows, macOS, Linux
+- **OS**: Windows, macOS, Linux (EXE/DLL icon extraction, copying to the system clipboard and the dark title bar are Windows-only)
 - **Python**: 3.10+ for source use; the included Windows build script requires exactly **Python 3.13.12**
 
 ---
@@ -27,6 +27,7 @@ A full-featured, cross-platform icon creator and editor written in Python. Creat
 <img width="1562" height="949" alt="image" src="https://github.com/user-attachments/assets/b90271ca-51e4-4904-b294-f0ccf0f6e0e6" />
 <br>
 ### 1. File Operations
+- **New** (`Ctrl+N`, File menu): Start a blank transparent canvas, `1–4096` pixels per side (the app starts with `256 x 256`)
 - **Open**: Load an existing image (`PNG`, `JPG`, `BMP`, `GIF`, `TIFF`, `WebP`, `ICO`). Opening a Windows executable (`.exe`) or library (`.dll`) will spawn a visual selector allowing you to choose which embedded icon to extract.
 
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**EXE/DLL Icon Selector:**
@@ -34,9 +35,11 @@ A full-featured, cross-platform icon creator and editor written in Python. Creat
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img width="362" height="311" alt="image" src="https://github.com/user-attachments/assets/de9849fc-a39d-47a8-abf6-0bbf7d95cad7" />
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
 <br>
+- **Open Recent** (File menu): The last 5 opened files
 - **Save**: Save the current composite canvas as a flat `PNG`
 - **Export ICO**: Export a multi-resolution Windows icon with preview
 - **Export ICNS**: Export a macOS icon using Pillow-based `.icns` export
+- **Unsaved changes**: New, Open and Exit ask whether to save first
 
 ### 2. Drawing Tools
 Select a tool to interact with the main canvas. The active tool button appears depressed.
@@ -66,6 +69,7 @@ Select a tool to interact with the main canvas. The active tool button appears d
 - **Fit**: Fit the canvas to the current window size
 - **Reset**: Scroll back to the top-left of the canvas
 - **Zoom Slider**: Set zoom level from `1x` to `16x`
+- **Theme** (View menu): Light, Dark or System. In Dark, the window title bar is dark too (Windows 10 1809+ / 11)
 
 ### 5. Canvas Size
 - **Drag the handles**: Small squares on the canvas's right edge, bottom edge and bottom-right corner. Drag one to make the canvas wider, taller or both; a dashed outline and the status bar show the new size until you release
@@ -83,18 +87,30 @@ The panel on the right of the canvas lists the layers, top layer first. Drawing 
 - **◉**: Show or hide the active layer (hidden layers are left out of Save and Export)
 - Save PNG and the ICO/ICNS exports use all visible layers flattened together
 
+### 7. Quick Actions (Edit menu)
+- **Invert Colors**, **Grayscale**, **Flip Horizontal**, **Flip Vertical**: Apply to the active layer (transparency is kept)
+- **Trim Transparent**: Crop the canvas to the visible (non-transparent) content of all visible layers
+- **Make Background Transparent**: On the active layer, makes every pixel that exactly matches the most common corner color transparent
+
 ### Top Menu Bar
 - **File**: New Canvas, Open Recent, Save, Export ICO, Export ICNS, Exit
 - **Edit**: Undo/Redo, Copy, Paste, Quick Actions (Invert, Grayscale, Flip, Trim Transparent, Make Background Transparent), Canvas Size, Select All, Deselect
-- **View**: Grid toggle, Light/Dark/System theme
+- **View**: Show Grid, Light/Dark/System theme
 - **Help**: About
 
 ---
 
 ## Navigation & Shortcuts
 
+### File
+- **New**: `Ctrl+N`
+- **Open**: `Ctrl+O`
+- **Save PNG**: `Ctrl+S`
+- **Export ICO**: `Ctrl+E`
+
 ### View / Navigation
-- **Zoom**: `Ctrl + Mouse Wheel`
+- **Zoom**: `Ctrl + Mouse Wheel` (zooms around the mouse pointer)
+- **Scroll**: `Mouse Wheel` (vertical), `Shift + Mouse Wheel` (horizontal)
 - **Pan**: `Middle Mouse Button Drag` or hold `Space + Left Drag`
 - **Fit to Window**: `F`
 
@@ -106,6 +122,7 @@ The panel on the right of the canvas lists the layers, top layer first. Drawing 
 - **Select All**: `Ctrl+A`
 - **Canvas Size**: `Ctrl+W`
 - Ctrl shortcuts also work with Caps Lock on
+- Undo history keeps the last 50 steps (fewer for very large images, to stay under about 512 MB)
 - **Clear Selection / Deselect / Commit Move**: `Esc`
 - **Delete Selected Area**: `Delete`
 
@@ -136,18 +153,22 @@ The editor supports rectangular selection and moving selected pixels as a floati
 - Press `Delete` to clear the selected area to transparency (on a floating selection, `Delete` discards it)
 - The selection covers every pixel inside the box, including the row and column under the end point
 
+### Clipboard
+- On Windows, `Ctrl+C` puts the selection on the system clipboard as PNG (keeps transparency) and as a bitmap (for older apps such as classic Paint)
+- `Ctrl+V` pastes an image copied in another app, or an image file copied in File Explorer; if the system clipboard has no image, it pastes the last selection copied in the editor
+
 ---
 
 ## Export Details
 
 ### ICO Export
 - Live preview of generated sizes before saving
-- Standard Windows icon sizes such as `256, 128, 64, 48, 32, 24, 16`
-- Resampling options supported internally through Pillow helpers
-- Optional export of a companion PNG set in a sibling folder
+- Sizes `256, 128, 64, 48, 32, 24, 16`; each is resized with Lanczos, keeping the aspect ratio and centering the image on a transparent square
+- The ICO format stores sizes up to `256 x 256`; larger sizes (for example from `--sizes` in the CLI) are left out
+- Optional export of a companion PNG set in a sibling folder named `<icon name>_png`
 
 ### ICNS Export
-- Live preview of generated sizes before saving
+- Live preview of generated sizes before saving (smaller thumbnails than the ICO preview)
 - Standard macOS export sizes such as `1024, 512, 256, 128, 64, 32, 16`
 - `.icns` export is handled through Pillow by saving from the largest prepared square RGBA image
 - No `icnsutil` dependency is required; the only runtime dependency is `Pillow`
@@ -170,7 +191,7 @@ The editor can open the following formats:
 - `.exe` (Windows icon resource extraction)
 - `.dll` (Windows icon resource extraction)
 
-Loaded images are converted to RGBA automatically, and very large images may be downscaled for more responsive editing.
+Loaded images are converted to RGBA automatically. Images larger than `3072` pixels on a side are scaled down (keeping the aspect ratio) for responsive editing.
 
 ---
 
@@ -192,16 +213,18 @@ python icon_editor/main.py --cli --input-dir ./images --pattern "*.png" --out-di
 ### CLI Notes
 - `--cli` enables command-line mode
 - Use `--input` and `--output` for a single export
-- Use `--input-dir` for batch export
-- `--sizes` accepts comma-separated icon sizes
-- `--resample` accepts:
+- Use `--input-dir` for batch export; it searches subfolders too
+- `--pattern` picks the batch input files (default `*.png`)
+- `--out-dir` sets the batch output folder (default `<input-dir>/ico_output`)
+- `--sizes` accepts comma-separated icon sizes (default `16,24,32,48,64,128,256`; sizes above `256` are not stored in `.ico` files)
+- `--resample` accepts (default `lanczos`):
   - `nearest`
   - `bilinear`
   - `bicubic`
   - `lanczos`
 - `--no-aspect` disables aspect-ratio preservation
 - `--export-pngs` also writes a PNG set for each generated size
-- `--max-dim` controls automatic downscaling for large source images in CLI mode
+- `--max-dim` controls automatic downscaling for large source images in CLI mode (default `3072`)
 
 ---
 
@@ -219,7 +242,7 @@ BUILD_EXE.bat
 
 What the script does:
 
-1. Checks for **exactly Python 3.13.12**
+1. Checks for **exactly Python 3.13.12** (through the `py` launcher, so Python doesn't need to be on `PATH`, or `python` on `PATH`)
 2. Creates a fresh virtual environment in `.venv`
 3. Activates the virtual environment
 4. Upgrades `pip`, `setuptools`, and `wheel`
@@ -231,7 +254,7 @@ Important notes:
 
 - The script requires **Python 3.13.12**
 - If the wrong version is installed, it opens the official Python download page for that required version
-- The build output is written to the `dist/` folder
+- The build output is written to the `dist/` folder as `Pyicon Editor.exe` (a single file of about 13 MB)
 
 ### macOS / Linux (Manual)
 
@@ -323,7 +346,7 @@ The canvas and window tests open a hidden Tk window and are skipped when no disp
 ## Project Notes
 
 - The app uses `tkinter` for the GUI and Pillow for image processing
-- Theme preference and recent files are stored in a user config file
+- Theme preference and recent files are stored in `.icon_editor_config.json` in your home folder
 - The project is licensed under the MIT License
 - Third-party notices for Python/tkinter and Pillow are included in `NOTICE`
 
