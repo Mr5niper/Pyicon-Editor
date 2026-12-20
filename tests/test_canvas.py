@@ -156,6 +156,25 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed._on_mouse_up(ev(2, 2))
         self.assertEqual(self.layer().getpixel((2, 2)), RED)
 
+    def test_click_right_after_window_resize_is_ignored(self):
+        # Title-bar double-click maximize: Tk reports a click on the canvas right after the resize
+        self.ed.set_tool(ToolType.PENCIL)
+        self.ed._on_window_configure(SimpleNamespace(widget=self.root, width=1700, height=1000))
+        self.drag(ToolType.PENCIL, (2, 2), (2, 2))
+        self.assertEqual(self.layer().getpixel((2, 2)), RED)
+        self.assertEqual(len(self.ed.history), 1)
+
+        # Once the guard time has passed, clicks paint again
+        self.ed._window_resized_at -= 1.0
+        self.ed.set_color((0, 0, 0, 255))
+        self.drag(ToolType.PENCIL, (2, 2), (2, 2))
+        self.assertEqual(self.layer().getpixel((2, 2)), (0, 0, 0, 255))
+
+    def test_child_widget_configure_does_not_trigger_guard(self):
+        self.ed._window_resized_at = float("-inf")
+        self.ed._on_window_configure(SimpleNamespace(widget=self.ed.canvas, width=5, height=5))
+        self.assertEqual(self.ed._window_resized_at, float("-inf"))
+
     # --- quick actions ---
     def test_grayscale_keeps_transparency(self):
         self.layer().putpixel((0, 0), (0, 0, 0, 0))

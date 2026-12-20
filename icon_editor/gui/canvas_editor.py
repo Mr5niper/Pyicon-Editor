@@ -1,3 +1,4 @@
+import time
 import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox
 from PIL import Image, ImageTk, ImageDraw, ImageOps, ImageChops, ImageFont
@@ -12,6 +13,11 @@ UNDO_LIMIT = 50
 UNDO_MAX_BYTES = 512 * 1024 * 1024
 
 SHAPE_TOOLS = (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE)
+
+# Ignore canvas clicks this soon (seconds) after the window changes size. When a
+# title-bar double-click maximizes or restores the window, the canvas can end up
+# under the still-pressed mouse button and Tk then reports a click on it.
+RESIZE_CLICK_GUARD = 0.3
 
 
 def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
@@ -288,6 +294,20 @@ class CanvasEditor(ttk.Frame):
 
         self._first_fit_done = False
         self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
+
+        self._toplevel = self.winfo_toplevel()
+        self._window_size = None
+        self._window_resized_at = float("-inf")
+        self._toplevel.bind("<Configure>", self._on_window_configure, add="+")
+
+    def _on_window_configure(self, event):
+        # A toplevel's <Configure> binding also fires for its child widgets; only track the window itself
+        if event.widget is not self._toplevel:
+            return
+        size = (event.width, event.height)
+        if size != self._window_size:
+            self._window_size = size
+            self._window_resized_at = time.monotonic()
 
     def _on_canvas_configure(self, event):
         if not self._first_fit_done and self.layers:
@@ -661,6 +681,9 @@ class CanvasEditor(ttk.Frame):
         self._gesture = False
         if not self.layers:
             return
+
+        if time.monotonic() - self._window_resized_at < RESIZE_CLICK_GUARD:
+            return  # click left over from a title-bar double-click (see RESIZE_CLICK_GUARD)
 
         if self._space_pan_active:
             self.canvas.scan_mark(event.x, event.y)
