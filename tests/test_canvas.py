@@ -96,14 +96,31 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed.undo()
         self.assertEqual(self.layer().getpixel((3, 3)), RED)
 
-    def test_translucent_brush_blends(self):
+    def test_translucent_brush_replaces(self):
         self.ed.set_brush_size(1)
         self.ed.set_alpha(128)
         self.ed.set_color((0, 0, 255, 255))
         self.drag(ToolType.PENCIL, (1, 1), (4, 1))
-        r, g, b, a = self.layer().getpixel((2, 1))
-        self.assertEqual(a, 255)
-        self.assertTrue(100 < r < 160 and 100 < b < 160, (r, g, b))
+        self.assertEqual(self.layer().getpixel((2, 1)), (0, 0, 255, 128))
+
+    def test_alpha_zero_brush_paints_transparency(self):
+        self.ed.set_brush_size(1)
+        self.ed.set_alpha(0)
+        self.drag(ToolType.PENCIL, (1, 1), (4, 1))
+        self.assertEqual(self.layer().getpixel((2, 1))[3], 0)
+        self.assertEqual(self.layer().getpixel((2, 5)), RED)
+
+    def test_alpha_zero_rectangle_paints_transparency(self):
+        self.ed.set_alpha(0)
+        self.ed.shape_fill = True
+        self.drag(ToolType.SHAPE_RECT, (2, 2), (5, 5))
+        self.assertEqual(self.count(self.layer(), lambda p: p[3] == 0), 16)
+
+    def test_alpha_zero_text_paints_transparency(self):
+        self.ed.load_image(Image.new("RGBA", (60, 30), RED))
+        self.ed.set_alpha(0)
+        self.ed._draw_text(2, 2, "MM", 20)
+        self.assertGreater(self.count(self.layer(), lambda p: p[3] == 0), 20)
 
     def test_translucent_stroke_does_not_stack_on_itself(self):
         self.ed.set_brush_size(5)

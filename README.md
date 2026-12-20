@@ -46,9 +46,9 @@ Select a tool to interact with the main canvas. The active tool button appears d
 
 - **Selection (S)**: Drag a rectangle to select an area. Like Paint, hovering over the selection shows the move cursor and dragging it moves the selected pixels; dragging anywhere else starts a new selection. Press `Esc` to clear
 - **Move (V)**: Drag a selected area to a new location (the Selection tool can do this too). The floating selection preview and selection box move together, and switching to a drawing tool or pressing `Esc` commits the move to the canvas
-- **Brush (B)**: Freehand drawing. With Alpha below 255 the stroke blends over the pixels underneath
+- **Brush (B)**: Freehand drawing
 - **Eraser (E)**: Erase pixels to full transparency
-- **Fill (G)**: Flood-fill an area based on color similarity (replaces the area with the color, Alpha included, so Alpha 0 fills with transparency)
+- **Fill (G)**: Flood-fill an area based on color similarity
 - **Eyedropper (I)**: Click the canvas to pick an RGBA color; the Alpha slider follows the picked pixel. Like Paint, it then switches back to the tool you were using before
 - **Magic Eraser (M)**: Flood-fill an area with transparency
 - **Text (T)**: Click on the canvas, enter text, and stamp it using a chosen font size
@@ -61,7 +61,7 @@ Select a tool to interact with the main canvas. The active tool button appears d
 - **Filled**: Toggle filled mode for Rectangle and Ellipse tools
 - **Size**: Adjust stroke width for Brush, Eraser, and Shape tools
 - **Color Box**: Open the system color picker
-- **Alpha**: Set paint opacity from `0–255`. Brush, shapes and text blend over existing pixels; Fill replaces them with the exact color and alpha; the Eraser always erases fully
+- **Alpha**: Set paint opacity from `0–255`. Brush, Fill, shapes and text replace pixels with the exact color and alpha (no blending), so Alpha 0 paints transparency
 - **Tol (Tolerance)**: Adjust how aggressively Fill and Magic Eraser spread across similar colors
 
 ### 4. View Controls
