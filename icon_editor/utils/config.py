@@ -4,7 +4,7 @@ from pathlib import Path
 
 # Single source for the app version shown in the title bar and About box.
 # Keep in step with version.txt (used for the EXE file properties).
-APP_VERSION = "1.4.2.0"
+APP_VERSION = "1.5.0.0"
 
 DEFAULT_PATH = Path.home() / ".icon_editor_config.json"
 
