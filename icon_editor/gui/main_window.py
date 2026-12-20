@@ -617,14 +617,44 @@ class MainWindow(tk.Tk):
 
                 self.style.configure("TSeparator", background=self._theme_colors["border"])
 
+            self._style_combobox()
             self._apply_widget_theme()
             self._set_title_bar_dark(mode_l == "dark")
 
         except Exception as e:
             print(f"Theme apply failed: {e}")
 
-    def _set_title_bar_dark(self, dark: bool):
-        """Ask Windows to draw this window's title bar dark (Windows 10 1809+ / 11). No-op elsewhere."""
+    def _style_combobox(self):
+        """Theme ttk Comboboxes (used in the Canvas Size dialog). Set in every theme so dark values don't linger."""
+        c = self._theme_colors or {}
+        field = c.get("field", "#ffffff")
+        text = c.get("text", "#111111")
+        muted = c.get("muted_text", "#333333")
+        bg = c.get("bg", "#f0f0f0")
+        self.style.configure(
+            "TCombobox",
+            fieldbackground=field,
+            background=c.get("control", "#ffffff"),
+            foreground=text,
+            arrowcolor=text,
+            bordercolor=c.get("border", "#b8b8b8"),
+            selectbackground=field,
+            selectforeground=text,
+        )
+        self.style.map(
+            "TCombobox",
+            fieldbackground=[("disabled", bg), ("readonly", field)],
+            foreground=[("disabled", muted), ("readonly", text)],
+            arrowcolor=[("disabled", muted)],
+        )
+        # The drop-down list is a classic Tk listbox
+        self.option_add("*TCombobox*Listbox.background", field)
+        self.option_add("*TCombobox*Listbox.foreground", text)
+
+    def _set_title_bar_dark(self, dark: bool, window=None):
+        """Ask Windows to draw a window's title bar dark (Windows 10 1809+ / 11). No-op elsewhere.
+        window defaults to the main window; pass a dialog's Toplevel to style it too."""
+        win = window or self
         if os.name != "nt":
             return
         try:
@@ -640,9 +670,9 @@ class MainWindow(tk.Tk):
             dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
             dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 
-            self.update_idletasks()
+            win.update_idletasks()
             # Tk's widget id is a child; its parent is the real top-level window
-            hwnd = user32.GetParent(self.winfo_id())
+            hwnd = user32.GetParent(win.winfo_id())
             if not hwnd:
                 return
 
@@ -860,6 +890,7 @@ class MainWindow(tk.Tk):
                 {"label": "Flip Vertical", "command": self._quick_flip_v},
                 {"label": "Trim Transparent", "command": self._quick_trim},
                 {"label": "Make Background Transparent", "command": self.make_bg_transparent},
+                {"label": "Canvas Size... (Ctrl+W)", "command": self.canvas_size_dialog},
                 "---",
                 {"label": "Select All (Ctrl+A)", "command": self.select_all},
                 {"label": "Deselect (Esc)", "command": self._deselect},
@@ -1073,7 +1104,8 @@ class MainWindow(tk.Tk):
             on_size_change=lambda w, h: self.after_idle(lambda: self._update_image_info(w, h)),
             on_zoom_change=lambda z: self.after_idle(lambda: self._update_zoom_info(z)),
             on_layers_changed=lambda: self.after_idle(self._refresh_layers_ui),
-            on_color_ui=lambda rgba: self.after_idle(lambda: self._set_ui_color(rgba))
+            on_color_ui=lambda rgba: self.after_idle(lambda: self._set_ui_color(rgba)),
+            on_tool_change=self._on_canvas_tool_change,
         )
         self.canvas_editor.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self._build_layers_panel(self.main_frame)
@@ -1368,6 +1400,12 @@ class MainWindow(tk.Tk):
         if hasattr(self, "canvas_editor"):
             self.canvas_editor.set_tool(tool)
 
+    def _on_canvas_tool_change(self, tool: ToolType):
+        """The canvas switched tools by itself (Eyedropper returning, paste); update the buttons."""
+        if tool != self.current_tool:
+            self.current_tool = tool
+            self._update_tool_visuals()
+
     def _pick_color(self, event=None):
         color = colorchooser.askcolor(
             color=f"#{self.current_color[0]:02x}{self.current_color[1]:02x}{self.current_color[2]:02x}"
@@ -1461,6 +1499,100 @@ class MainWindow(tk.Tk):
             self.recent_files.remove(s)
         self.recent_files.insert(0, s)
         self.recent_files = self.recent_files[:5]
+
+    def canvas_size_dialog(self):
+        """Set the canvas size by numbers: crop/extend from the top-left, or scale the image."""
+        ce = self.canvas_editor
+        if not ce.layers:
+            return
+        w0, h0 = ce.width(), ce.height()
+        colors = self._theme_colors or {}
+        is_dark = (self.theme or "System").lower() == "dark"
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Canvas Size")
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.configure(bg=colors.get("bg", "#f0f0f0"))
+        self._set_title_bar_dark(is_dark, dialog)
+
+        frm = ttk.Frame(dialog, padding=12)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(3, weight=1)  # wide rows stretch this empty column, not the "px" column
+
+        ttk.Label(frm, text=f"Current size: {w0} x {h0} px").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        w_var = tk.StringVar(value=str(w0))
+        h_var = tk.StringVar(value=str(h0))
+        ttk.Label(frm, text="Width:").grid(row=1, column=0, sticky="e", padx=(0, 6), pady=3)
+        w_entry = ttk.Entry(frm, textvariable=w_var, width=8)
+        w_entry.grid(row=1, column=1, sticky="w", pady=3)
+        ttk.Label(frm, text="px").grid(row=1, column=2, sticky="w", padx=(4, 0))
+        ttk.Label(frm, text="Height:").grid(row=2, column=0, sticky="e", padx=(0, 6), pady=3)
+        ttk.Entry(frm, textvariable=h_var, width=8).grid(row=2, column=1, sticky="w", pady=3)
+        ttk.Label(frm, text="px").grid(row=2, column=2, sticky="w", padx=(4, 0))
+
+        keep_var = tk.BooleanVar(value=False)
+        scale_var = tk.BooleanVar(value=False)
+        quality_var = tk.StringVar(value="Smooth")
+
+        ttk.Checkbutton(frm, text="Keep aspect ratio", variable=keep_var).grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(frm, text="Scale the image to the new size", variable=scale_var).grid(
+            row=4, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        quality_row = ttk.Frame(frm)
+        quality_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=(22, 0), pady=(2, 0))
+        ttk.Label(quality_row, text="Quality:").pack(side="left", padx=(0, 6))
+        quality = ttk.Combobox(quality_row, textvariable=quality_var, values=["Smooth", "Pixelated"],
+                               state="disabled", width=10)
+        quality.pack(side="left")
+        ttk.Label(frm, text="Without scaling, the image stays at the top-left;\n"
+                            "extra space is transparent and anything outside is cropped.",
+                  foreground=colors.get("muted_text", "#555555")).grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
+
+        scale_var.trace_add("write", lambda *_: quality.configure(state="readonly" if scale_var.get() else "disabled"))
+
+        # Keep aspect ratio: editing one side updates the other
+        syncing = {"on": False}
+
+        def sync(src, dst, ratio):
+            if syncing["on"] or not keep_var.get():
+                return
+            try:
+                v = int(src.get())
+            except ValueError:
+                return
+            syncing["on"] = True
+            dst.set(str(max(1, round(v * ratio))))
+            syncing["on"] = False
+
+        w_var.trace_add("write", lambda *_: sync(w_var, h_var, h0 / w0))
+        h_var.trace_add("write", lambda *_: sync(h_var, w_var, w0 / h0))
+
+        def ok(event=None):
+            try:
+                w, h = int(w_var.get()), int(h_var.get())
+            except ValueError:
+                messagebox.showerror("Invalid size", "Width and height must be whole numbers.", parent=dialog)
+                return
+            if not (1 <= w <= 4096 and 1 <= h <= 4096):
+                messagebox.showerror("Invalid size", "Please enter sizes between 1 and 4096.", parent=dialog)
+                return
+            dialog.destroy()
+            ce.resize_canvas(w, h, scale=scale_var.get(), smooth=(quality_var.get() == "Smooth"))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=7, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="OK", command=ok).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=dialog.destroy).pack(side="left", padx=(6, 0))
+        dialog.bind("<Return>", ok)
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+
+        w_entry.focus_set()
+        w_entry.select_range(0, "end")
+        dialog.grab_set()
+        self.wait_window(dialog)
 
     def new_canvas(self):
         # Check for unsaved changes before opening the dialog
@@ -1588,9 +1720,8 @@ class MainWindow(tk.Tk):
         self.canvas_editor.copy_selection()
         
     def paste_selection(self):
-        # If the paste is successful, automatically switch the UI to the Move tool
-        if self.canvas_editor.paste_selection():
-            self._select_tool(ToolType.MOVE)
+        # The canvas switches to the Select tool itself (tool buttons follow via on_tool_change)
+        self.canvas_editor.paste_selection()
 
     def select_all(self):
         if self.canvas_editor.select_all():
@@ -1637,6 +1768,7 @@ class MainWindow(tk.Tk):
             "c": self.copy_selection,
             "v": self.paste_selection,
             "a": self.select_all,
+            "w": self.canvas_size_dialog,
         }
         for key, fn in ctrl_keys.items():
             for k in (key, key.upper()):

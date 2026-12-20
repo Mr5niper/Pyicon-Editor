@@ -1,3 +1,4 @@
+import os
 import time
 import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox
@@ -18,6 +19,23 @@ SHAPE_TOOLS = (ToolType.SHAPE_LINE, ToolType.SHAPE_RECT, ToolType.SHAPE_ELLIPSE)
 # title-bar double-click maximizes or restores the window, the canvas can end up
 # under the still-pressed mouse button and Tk then reports a click on it.
 RESIZE_CLICK_GUARD = 0.3
+
+# Largest canvas side, in pixels (same limit as File > New)
+MAX_CANVAS_SIDE = 4096
+
+# Canvas-size handles: size at 96 DPI (scaled up on high-DPI screens), and the
+# empty margin kept right of and below the image so they always have room
+HANDLE_SIZE = 7
+HANDLE_PAD = 24
+
+_WINDOWS = os.name == "nt"
+HANDLE_CURSORS = {
+    "e": "size_we" if _WINDOWS else "sb_h_double_arrow",
+    "s": "size_ns" if _WINDOWS else "sb_v_double_arrow",
+    "se": "size_nw_se" if _WINDOWS else "bottom_right_corner",
+}
+DEFAULT_CURSOR = "cross"
+MOVE_CURSOR = "fleur"
 
 
 def _composite_at(dst: Image.Image, src: Image.Image, x: int, y: int):
@@ -64,6 +82,7 @@ class CanvasEditor(ttk.Frame):
         on_zoom_change=None,
         on_layers_changed=None,
         on_color_ui=None,
+        on_tool_change=None,
     ):
         super().__init__(parent)
         self.parent = parent
@@ -73,6 +92,7 @@ class CanvasEditor(ttk.Frame):
         self.on_zoom_change = on_zoom_change or (lambda z: None)
         self.on_layers_changed = on_layers_changed or (lambda: None)
         self.on_color_ui = on_color_ui or (lambda rgba: None)
+        self.on_tool_change = on_tool_change or (lambda tool: None)
 
         self._bg_cache = None
 
@@ -94,6 +114,8 @@ class CanvasEditor(ttk.Frame):
         self._space_pan_active = False
 
         self.tool = ToolType.PENCIL
+        # Tool to return to after the Eyedropper picks a color (like Paint)
+        self._tool_before_eyedropper = ToolType.PENCIL
         self.brush_size = 5
         self.color = (0, 0, 0, 255)
         self.alpha = 255
@@ -110,6 +132,9 @@ class CanvasEditor(ttk.Frame):
         # Gesture state (one mouse press -> drag -> release)
         self._gesture = False
         self._gesture_changed = False
+        self._moving_selection = False  # current gesture drags the selection
+        self._resize_handle = None      # "e", "s" or "se" while dragging a canvas-size handle
+        self._resize_target = None      # (w, h) shown while dragging a handle
         self.last_pos = None
 
         # In-progress brush stroke or shape, blended onto the active layer on release
@@ -295,6 +320,11 @@ class CanvasEditor(ttk.Frame):
         self._first_fit_done = False
         self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
 
+        # Scale the canvas-size handles with the screen DPI so they stay easy to grab
+        dpi_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+        self._handle_size = round(HANDLE_SIZE * dpi_scale)
+        self._handle_pad = round(HANDLE_PAD * dpi_scale)
+
         self._toplevel = self.winfo_toplevel()
         self._window_size = None
         self._window_resized_at = float("-inf")
@@ -362,8 +392,9 @@ class CanvasEditor(ttk.Frame):
             return
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
-        zw = cw // max(1, self.width())
-        zh = ch // max(1, self.height())
+        # Leave room for the canvas-size handles so fitting doesn't add scrollbars
+        zw = (cw - self._handle_pad) // max(1, self.width())
+        zh = (ch - self._handle_pad) // max(1, self.height())
         self.zoom = clamp(max(1, min(zw, zh)), 1, 16)
         self._refresh_display()
         self.reset_scroll()
@@ -378,11 +409,57 @@ class CanvasEditor(ttk.Frame):
         self.show_grid = show
         self._refresh_display()
 
+    # ---------- Canvas size ----------
+    def resize_canvas(self, width: int, height: int, scale: bool = False, smooth: bool = True) -> bool:
+        """
+        Change the canvas size. By default the image keeps its place at the
+        top-left and is cropped or extended with transparency (like dragging
+        Paint's canvas handles). With scale, every layer is resized to the new
+        size instead (smooth = Lanczos, otherwise nearest-neighbor for crisp pixels).
+        Returns True if the size changed.
+        """
+        if not self.layers:
+            return False
+        width = clamp(width, 1, MAX_CANVAS_SIDE)
+        height = clamp(height, 1, MAX_CANVAS_SIDE)
+        old_w, old_h = self.width(), self.height()
+        if (width, height) == (old_w, old_h):
+            return False
+
+        self._commit_floating_selection()
+        if scale:
+            method = Image.LANCZOS if smooth else Image.NEAREST
+            self.layers = [ly.resize((width, height), method) for ly in self.layers]
+        else:
+            resized = []
+            for ly in self.layers:
+                new = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                new.paste(ly, (0, 0))
+                resized.append(new)
+            self.layers = resized
+
+        self._reset_selection()
+        self._stroke = None
+        self._mark_dirty()
+        self._push_state()
+        self._refresh_display()
+        self.on_size_change(width, height)
+        self.on_layers_changed()
+        verb = "Scaled image" if scale else "Canvas resized"
+        self.on_status(f"{verb}: {old_w}x{old_h} \u2192 {width}x{height}")
+        return True
+
     # ---------- Tool settings ----------
     def set_tool(self, tool: ToolType):
-        if tool != ToolType.MOVE:
+        # The Select and Move tools can both drag a floating selection; any other tool places it
+        if tool not in (ToolType.MOVE, ToolType.SELECTION):
             self._commit_floating_selection()
+        if tool == ToolType.EYEDROPPER and self.tool != ToolType.EYEDROPPER:
+            self._tool_before_eyedropper = self.tool
+        changed = tool != self.tool
         self.tool = tool
+        if changed:
+            self.on_tool_change(tool)
         self.on_status(f"Tool: {tool.value}")
 
     def set_brush_size(self, size: int):
@@ -634,7 +711,10 @@ class CanvasEditor(ttk.Frame):
         self.sel_offset = (x0, y0)
         self.sel_rect = (x0, y0, x0 + self.sel_floating.width - 1, y0 + self.sel_floating.height - 1)
         self.sel_active = True
-        self.tool = ToolType.MOVE
+        # Like Paint: the pasted image is a selection you can drag with the Select tool
+        if self.tool not in (ToolType.MOVE, ToolType.SELECTION):
+            self.tool = ToolType.SELECTION
+            self.on_tool_change(self.tool)
 
         self._mark_dirty()
         self._push_state()
@@ -645,27 +725,70 @@ class CanvasEditor(ttk.Frame):
     # ---------- Events ----------
     def _on_space_down(self, event):
         self._space_pan_active = True
-        self.canvas.config(cursor="fleur")
+        self.canvas.config(cursor=MOVE_CURSOR)
 
     def _on_space_up(self, event):
         self._space_pan_active = False
-        self.canvas.config(cursor="cross")
+        self.canvas.config(cursor=DEFAULT_CURSOR)
 
     def _on_pan_press(self, event):
         self.canvas.focus_set()
         self.canvas.scan_mark(event.x, event.y)
-        self.canvas.config(cursor="fleur")
+        self.canvas.config(cursor=MOVE_CURSOR)
 
     def _on_pan_drag(self, event):
         self.canvas.scan_dragto(event.x, event.y, gain=1)
 
     def _on_pan_release(self, event):
-        self.canvas.config(cursor="cross")
+        self.canvas.config(cursor=DEFAULT_CURSOR)
 
     def _canvas_to_image(self, cx, cy):
         ix = int((cx + self.canvas.canvasx(0)) // self.zoom)
         iy = int((cy + self.canvas.canvasy(0)) // self.zoom)
         return ix, iy
+
+    def _handle_boxes(self):
+        """Screen boxes (canvas coords) of the right, bottom and corner canvas-size handles."""
+        w = self.width() * self.zoom
+        h = self.height() * self.zoom
+        s = self._handle_size
+        mid_x, mid_y = w // 2, h // 2
+        return {
+            "e": (w + 1, mid_y - s // 2, w + 1 + s, mid_y - s // 2 + s),
+            "s": (mid_x - s // 2, h + 1, mid_x - s // 2 + s, h + 1 + s),
+            "se": (w + 1, h + 1, w + 1 + s, h + 1 + s),
+        }
+
+    def _handle_at(self, event):
+        """
+        Which canvas-size handle (if any) is under the mouse. A few pixels of slack
+        make them easy to grab, but never over the image itself, so painting near
+        the right or bottom edge is unaffected.
+        """
+        if not self.layers:
+            return None
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        w = self.width() * self.zoom
+        h = self.height() * self.zoom
+        slack = 3
+        for name, (x0, y0, x1, y1) in self._handle_boxes().items():
+            left = max(x0 - slack, w) if name in ("e", "se") else x0 - slack
+            top = max(y0 - slack, h) if name in ("s", "se") else y0 - slack
+            if left <= x <= x1 + slack and top <= y <= y1 + slack:
+                return name
+        return None
+
+    def _over_selection(self, ix, iy):
+        bounds = self._sel_bounds()
+        if bounds is None:
+            return False
+        x0, y0, x1, y1 = bounds
+        return x0 <= ix <= x1 and y0 <= iy <= y1
+
+    def _set_cursor(self, cursor):
+        if self.canvas.cget("cursor") != cursor:
+            self.canvas.config(cursor=cursor)
 
     def _on_mouse_move(self, event):
         ix, iy = self._canvas_to_image(event.x, event.y)
@@ -674,11 +797,40 @@ class CanvasEditor(ttk.Frame):
         else:
             self.on_cursor(None, None)
 
+        # Hover cursor: resize arrows on the canvas handles, move arrows over a selection (Select/Move tools)
+        if self._space_pan_active or self._gesture:
+            return
+        handle = self._handle_at(event)
+        if handle:
+            self._set_cursor(HANDLE_CURSORS[handle])
+        elif self.tool in (ToolType.SELECTION, ToolType.MOVE) and self._over_selection(ix, iy):
+            self._set_cursor(MOVE_CURSOR)
+        else:
+            self._set_cursor(DEFAULT_CURSOR)
+
     def _new_stroke_layer(self):
         return Image.new("RGBA", (self.width(), self.height()), (0, 0, 0, 0))
 
+    def _start_moving_selection(self, ix, iy) -> bool:
+        """Begin dragging the selection if (ix, iy) is on it; lifts the pixels into a floating selection."""
+        if not self._over_selection(ix, iy):
+            return False
+        if self.sel_floating is None:
+            layer = self.layers[self.active_layer]
+            x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
+            self.sel_floating = layer.crop((x0, y0, x1 + 1, y1 + 1))
+            ImageDraw.Draw(layer).rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+            self.sel_offset = (x0, y0)
+            self.sel_rect = (x0, y0, x1, y1)
+            self._gesture_changed = True
+            self._invalidate()
+        self._moving_selection = True
+        return True
+
     def _on_mouse_down(self, event):
         self._gesture = False
+        self._moving_selection = False
+        self._resize_handle = None
         if not self.layers:
             return
 
@@ -687,6 +839,13 @@ class CanvasEditor(ttk.Frame):
 
         if self._space_pan_active:
             self.canvas.scan_mark(event.x, event.y)
+            return
+
+        handle = self._handle_at(event)
+        if handle:
+            self._resize_handle = handle
+            self._resize_target = (self.width(), self.height())
+            self._gesture = True
             return
 
         ix, iy = self._canvas_to_image(event.x, event.y)
@@ -715,19 +874,18 @@ class CanvasEditor(ttk.Frame):
             self._gesture_changed = erase_region(layer, (ix, iy), tolerance=self.fill_tolerance)
             self._invalidate()
         elif self.tool == ToolType.SELECTION:
-            self._commit_floating_selection()
-            self.sel_active = True
-            self.sel_start = (ix, iy)
-            self.sel_rect = None  # created on drag; a plain click clears the selection
+            # Like Paint: dragging on the selection moves it; anywhere else starts a new selection
+            if not self._start_moving_selection(ix, iy):
+                self._commit_floating_selection()
+                self.sel_active = True
+                self.sel_start = (ix, iy)
+                self.sel_rect = None  # created on drag; a plain click clears the selection
         elif self.tool == ToolType.MOVE:
-            if self.sel_floating is None and self.sel_active and self.sel_rect and self._point_in_rect((ix, iy), self.sel_rect):
-                x0, y0, x1, y1 = self._norm_rect(self.sel_rect)
-                self.sel_floating = layer.crop((x0, y0, x1 + 1, y1 + 1))
-                ImageDraw.Draw(layer).rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
-                self.sel_offset = (x0, y0)
-                self.sel_rect = (x0, y0, x1, y1)
-                self._gesture_changed = True
-                self._invalidate()
+            # A floating selection follows the drag from anywhere; otherwise start on the selection
+            if self.sel_floating is not None:
+                self._moving_selection = True
+            else:
+                self._start_moving_selection(ix, iy)
         elif self.tool in SHAPE_TOOLS:
             self.shape_start = (ix, iy)
             self._update_shape_preview(self.shape_start, (ix, iy))
@@ -743,6 +901,22 @@ class CanvasEditor(ttk.Frame):
 
         self._refresh_display()
 
+    def _drag_resize_handle(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        w, h = self.width(), self.height()
+        if self._resize_handle in ("e", "se"):
+            w = clamp(round(x / self.zoom), 1, MAX_CANVAS_SIDE)
+        if self._resize_handle in ("s", "se"):
+            h = clamp(round(y / self.zoom), 1, MAX_CANVAS_SIDE)
+        self._resize_target = (w, h)
+        self.canvas.delete("resize_outline")
+        self.canvas.create_rectangle(
+            0, 0, w * self.zoom, h * self.zoom,
+            outline="#00c8ff", dash=(4, 3), width=1, tags="resize_outline",
+        )
+        self.on_status(f"Canvas: {self.width()}x{self.height()} \u2192 {w}x{h}")
+
     def _on_mouse_drag(self, event):
         if not self.layers:
             return
@@ -751,6 +925,9 @@ class CanvasEditor(ttk.Frame):
             return
         if not self._gesture:
             return
+        if self._resize_handle:
+            self._drag_resize_handle(event)
+            return
 
         ix, iy = self._canvas_to_image(event.x, event.y)
         ix = clamp(ix, 0, self.width() - 1)
@@ -758,7 +935,14 @@ class CanvasEditor(ttk.Frame):
         if (ix, iy) == self.last_pos:
             return
 
-        if self.tool == ToolType.PENCIL and self._stroke is not None:
+        if self._moving_selection and self.sel_floating is not None:
+            dx = ix - self.last_pos[0]
+            dy = iy - self.last_pos[1]
+            ox, oy = self.sel_offset[0] + dx, self.sel_offset[1] + dy
+            self.sel_offset = (ox, oy)
+            self.sel_rect = (ox, oy, ox + self.sel_floating.width - 1, oy + self.sel_floating.height - 1)
+            self._gesture_changed = True
+        elif self.tool == ToolType.PENCIL and self._stroke is not None:
             draw_brush_line(self._stroke, self.last_pos, (ix, iy), self.color, self.brush_size)
         elif self.tool == ToolType.ERASER:
             draw_brush_line(self.layers[self.active_layer], self.last_pos, (ix, iy), (0, 0, 0, 0), self.brush_size)
@@ -767,13 +951,6 @@ class CanvasEditor(ttk.Frame):
         elif self.tool == ToolType.SELECTION and self.sel_start:
             x0, y0 = self.sel_start
             self.sel_rect = self._norm_rect((x0, y0, ix, iy))
-        elif self.tool == ToolType.MOVE and self.sel_floating is not None:
-            dx = ix - self.last_pos[0]
-            dy = iy - self.last_pos[1]
-            ox, oy = self.sel_offset[0] + dx, self.sel_offset[1] + dy
-            self.sel_offset = (ox, oy)
-            self.sel_rect = (ox, oy, ox + self.sel_floating.width - 1, oy + self.sel_floating.height - 1)
-            self._gesture_changed = True
         elif self.tool in SHAPE_TOOLS and self.shape_start:
             self._update_shape_preview(self.shape_start, (ix, iy))
 
@@ -785,7 +962,18 @@ class CanvasEditor(ttk.Frame):
             return
         self._gesture = False
 
-        if self.tool == ToolType.SELECTION:
+        if self._resize_handle:
+            self._resize_handle = None
+            self.canvas.delete("resize_outline")
+            target, self._resize_target = self._resize_target, None
+            if target and not self.resize_canvas(*target):
+                self.on_status(f"Canvas: {self.width()}x{self.height()}")
+            self._on_mouse_move(event)  # refresh the hover cursor
+            return
+
+        if self._moving_selection:
+            self._moving_selection = False
+        elif self.tool == ToolType.SELECTION:
             if self.sel_rect is None:
                 self.clear_selection()
             else:
@@ -810,7 +998,12 @@ class CanvasEditor(ttk.Frame):
             self._mark_dirty()
             self._push_state()
 
+        if self.tool == ToolType.EYEDROPPER:
+            # Like Paint: after picking a color, go back to the tool used before the Eyedropper
+            self.set_tool(self._tool_before_eyedropper or ToolType.PENCIL)
+
         self._refresh_display()
+        self._on_mouse_move(event)  # refresh the hover cursor
 
     def _on_mouse_wheel(self, event):
         ctrl = (event.state & 0x4) != 0
@@ -860,8 +1053,8 @@ class CanvasEditor(ttk.Frame):
         new_cx = cx * scale
         new_cy = cy * scale
 
-        total_w = self.width() * new_zoom
-        total_h = self.height() * new_zoom
+        total_w = self.width() * new_zoom + self._handle_pad
+        total_h = self.height() * new_zoom + self._handle_pad
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
         sr_w = max(total_w, cw)
@@ -1046,8 +1239,9 @@ class CanvasEditor(ttk.Frame):
             if not self.layers:
                 return
 
-            total_w = self.width() * self.zoom
-            total_h = self.height() * self.zoom
+            # Leave a margin right/below the image for the canvas-size handles
+            total_w = self.width() * self.zoom + self._handle_pad
+            total_h = self.height() * self.zoom + self._handle_pad
 
             cw = max(1, self.canvas.winfo_width())
             ch = max(1, self.canvas.winfo_height())
@@ -1095,5 +1289,18 @@ class CanvasEditor(ttk.Frame):
             else:
                 self.canvas.itemconfig(self._canvas_image_id, image=self._display_image)
                 self.canvas.coords(self._canvas_image_id, anchor_x, anchor_y)
+
+            self._draw_handles()
         finally:
             self._is_refreshing = False
+
+    def _draw_handles(self):
+        """Small squares on the right edge, bottom edge and corner for resizing the canvas (like Paint)."""
+        for name, box in self._handle_boxes().items():
+            tag = f"handle_{name}"
+            if self.canvas.find_withtag(tag):
+                self.canvas.coords(tag, *box)
+            else:
+                self.canvas.create_rectangle(*box, fill="#ffffff", outline="#3c3c3c", width=1, tags=("handle", tag))
+        self.canvas.tag_raise("handle")
+        self.canvas.tag_raise("resize_outline")

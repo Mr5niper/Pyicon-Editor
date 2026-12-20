@@ -41,12 +41,12 @@ A full-featured, cross-platform icon creator and editor written in Python. Creat
 ### 2. Drawing Tools
 Select a tool to interact with the main canvas. The active tool button appears depressed.
 
-- **Selection (S)**: Drag a rectangle to select an area. Press `Esc` to clear
-- **Move (V)**: Drag a selected area to a new location. The floating selection preview and selection box move together, and switching tools or pressing `Esc` commits the move to the canvas
+- **Selection (S)**: Drag a rectangle to select an area. Like Paint, hovering over the selection shows the move cursor and dragging it moves the selected pixels; dragging anywhere else starts a new selection. Press `Esc` to clear
+- **Move (V)**: Drag a selected area to a new location (the Selection tool can do this too). The floating selection preview and selection box move together, and switching to a drawing tool or pressing `Esc` commits the move to the canvas
 - **Brush (B)**: Freehand drawing. With Alpha below 255 the stroke blends over the pixels underneath
 - **Eraser (E)**: Erase pixels to full transparency
 - **Fill (G)**: Flood-fill an area based on color similarity (blends like the Brush when Alpha is below 255)
-- **Eyedropper (I)**: Click the canvas to pick an RGBA color; the Alpha slider follows the picked pixel
+- **Eyedropper (I)**: Click the canvas to pick an RGBA color; the Alpha slider follows the picked pixel. Like Paint, it then switches back to the tool you were using before
 - **Magic Eraser (M)**: Flood-fill an area with transparency
 - **Text (T)**: Click on the canvas, enter text, and stamp it using a chosen font size
 - **Shapes**:
@@ -67,7 +67,14 @@ Select a tool to interact with the main canvas. The active tool button appears d
 - **Reset**: Scroll back to the top-left of the canvas
 - **Zoom Slider**: Set zoom level from `1x` to `16x`
 
-### 5. Layers Panel
+### 5. Canvas Size
+- **Drag the handles**: Small squares on the canvas's right edge, bottom edge and bottom-right corner. Drag one to make the canvas wider, taller or both; a dashed outline and the status bar show the new size until you release
+- **Set it by numbers**: **Edit → Canvas Size...** (`Ctrl+W`) sets the width and height in pixels (1–4096), with an optional **Keep aspect ratio**
+- By default the image stays at the top-left: new space is transparent and anything outside the new size is cropped (like Paint's handles)
+- Tick **Scale the image to the new size** to stretch or shrink the picture instead; **Quality** is **Smooth** (Lanczos) or **Pixelated** (nearest neighbor, keeps hard pixel edges)
+- Resizing applies to every layer and can be undone
+
+### 6. Layers Panel
 The panel on the right of the canvas lists the layers, top layer first. Drawing tools work on the selected (active) layer.
 
 - **Click** a layer to make it active; **double-click** to rename it
@@ -78,7 +85,7 @@ The panel on the right of the canvas lists the layers, top layer first. Drawing 
 
 ### Top Menu Bar
 - **File**: New Canvas, Open Recent, Save, Export ICO, Export ICNS, Exit
-- **Edit**: Undo/Redo, Copy, Paste, Quick Actions (Invert, Grayscale, Flip, Trim Transparent, Make Background Transparent), Select All, Deselect
+- **Edit**: Undo/Redo, Copy, Paste, Quick Actions (Invert, Grayscale, Flip, Trim Transparent, Make Background Transparent), Canvas Size, Select All, Deselect
 - **View**: Grid toggle, Light/Dark/System theme
 - **Help**: About
 
@@ -97,6 +104,7 @@ The panel on the right of the canvas lists the layers, top layer first. Drawing 
 - **Copy**: `Ctrl+C`
 - **Paste**: `Ctrl+V`
 - **Select All**: `Ctrl+A`
+- **Canvas Size**: `Ctrl+W`
 - Ctrl shortcuts also work with Caps Lock on
 - **Clear Selection / Deselect / Commit Move**: `Esc`
 - **Delete Selected Area**: `Delete`
@@ -121,10 +129,10 @@ The panel on the right of the canvas lists the layers, top layer first. Drawing 
 The editor supports rectangular selection and moving selected pixels as a floating selection.
 
 - Draw a selection using the **Selection** tool (or use `Ctrl+A` to Select All)
-- Copy the selection using `Ctrl+C` and paste it as a floating selection with `Ctrl+V`
-- Switch to the **Move** tool and drag inside the selected region to reposition it
+- Copy the selection using `Ctrl+C` and paste it as a floating selection with `Ctrl+V`; pasting switches to the **Selection** tool so you can drag the pasted image into place
+- Drag inside the selected region with the **Selection** tool (the cursor shows move arrows) or the **Move** tool to reposition it
 - The moved selection preview and the visible selection box stay aligned while dragging
-- Press `Esc` or switch to another tool to commit the moved selection back onto the active layer
+- Press `Esc`, start a new selection, or switch to a drawing tool to commit the moved selection back onto the active layer
 - Press `Delete` to clear the selected area to transparency (on a floating selection, `Delete` discards it)
 - The selection covers every pixel inside the box, including the row and column under the end point
 

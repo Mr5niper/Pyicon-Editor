@@ -175,6 +175,128 @@ class CanvasEditorTests(unittest.TestCase):
         self.ed._on_window_configure(SimpleNamespace(widget=self.ed.canvas, width=5, height=5))
         self.assertEqual(self.ed._window_resized_at, float("-inf"))
 
+    # --- Paint-style tools ---
+    def test_select_tool_drags_selection_when_started_on_it(self):
+        self.layer().paste(BLUE, (2, 2, 4, 4))  # 2x2 blue block
+        self.ed._mark_dirty()
+        self.ed._push_state()
+        self.drag(ToolType.SELECTION, (2, 2), (3, 3))
+        self.drag(ToolType.SELECTION, (2, 2), (6, 6))  # starts on the selection -> moves it
+        self.assertEqual(self.ed.tool, ToolType.SELECTION)
+        self.assertIsNotNone(self.ed.sel_floating)
+        self.ed.clear_selection()
+        out = self.ed.get_composite()
+        self.assertEqual(out.getpixel((6, 6)), BLUE)
+        self.assertEqual(out.getpixel((7, 7)), BLUE)
+        self.assertEqual(out.getpixel((2, 2))[3], 0)
+        self.ed.undo()  # one undo step puts the block back
+        self.assertEqual(self.ed.get_composite().getpixel((2, 2)), BLUE)
+
+    def test_select_tool_drag_off_selection_starts_new_one(self):
+        self.drag(ToolType.SELECTION, (1, 1), (2, 2))
+        self.drag(ToolType.SELECTION, (1, 1), (5, 5))  # lift + move
+        self.drag(ToolType.SELECTION, (0, 8), (2, 9))  # outside -> places the move, new selection
+        self.assertIsNone(self.ed.sel_floating)
+        self.assertEqual(self.ed.sel_rect, (0, 8, 2, 9))
+        self.assertEqual(self.layer().getpixel((1, 1))[3], 0)  # the move was placed
+
+    def test_hover_cursor_over_selection(self):
+        self.drag(ToolType.SELECTION, (2, 2), (5, 5))
+        self.ed._on_mouse_move(ev(3, 3))
+        self.assertEqual(self.ed.canvas.cget("cursor"), "fleur")
+        self.ed._on_mouse_move(ev(8, 8))
+        self.assertEqual(self.ed.canvas.cget("cursor"), "cross")
+        self.ed.set_tool(ToolType.PENCIL)
+        self.ed._on_mouse_move(ev(3, 3))
+        self.assertEqual(self.ed.canvas.cget("cursor"), "cross")
+
+    def test_eyedropper_returns_to_previous_tool(self):
+        seen = []
+        self.ed.on_tool_change = seen.append
+        for previous in (ToolType.FILL, ToolType.SHAPE_RECT, ToolType.PENCIL):
+            self.ed.set_tool(previous)
+            self.ed.set_tool(ToolType.EYEDROPPER)
+            self.ed._on_mouse_down(ev(1, 1))
+            self.ed._on_mouse_up(ev(1, 1))
+            self.assertEqual(self.ed.tool, previous)
+            self.assertEqual(self.ed.color[:3], RED[:3])
+            self.assertEqual(seen[-1], previous)
+
+    def test_paste_switches_to_select_tool(self):
+        seen = []
+        self.ed.on_tool_change = seen.append
+        self.ed.set_tool(ToolType.PENCIL)
+        self.ed.clipboard_image = Image.new("RGBA", (2, 2), BLUE)
+        import PIL.ImageGrab
+        orig = PIL.ImageGrab.grabclipboard
+        PIL.ImageGrab.grabclipboard = lambda: None
+        try:
+            self.ed.paste_selection()
+        finally:
+            PIL.ImageGrab.grabclipboard = orig
+        self.assertEqual(self.ed.tool, ToolType.SELECTION)
+        self.assertEqual(seen[-1], ToolType.SELECTION)
+        self.drag(ToolType.SELECTION, (0, 0), (4, 4))  # drag the pasted image
+        self.ed.clear_selection()
+        self.assertEqual(self.ed.get_composite().getpixel((5, 5)), BLUE)
+
+    # --- canvas size ---
+    def test_resize_canvas_extend_and_crop(self):
+        self.ed.resize_canvas(15, 12)
+        self.assertEqual((self.ed.width(), self.ed.height()), (15, 12))
+        self.assertEqual(self.layer().getpixel((9, 9)), RED)
+        self.assertEqual(self.layer().getpixel((12, 11))[3], 0)
+        self.ed.resize_canvas(4, 3)
+        self.assertEqual(self.layer().size, (4, 3))
+        self.ed.undo()
+        self.ed.undo()
+        self.assertEqual((self.ed.width(), self.ed.height()), (10, 10))
+
+    def test_resize_canvas_scale(self):
+        self.layer().paste(BLUE, (0, 0, 5, 10))  # left half blue
+        self.ed.resize_canvas(20, 20, scale=True, smooth=False)
+        self.assertEqual(self.layer().getpixel((9, 5)), BLUE)
+        self.assertEqual(self.layer().getpixel((10, 5)), RED)
+
+    def test_resize_canvas_all_layers_and_limits(self):
+        self.ed.layer_add()
+        self.ed.resize_canvas(99999, 0)
+        self.assertEqual({ly.size for ly in self.ed.layers}, {(4096, 1)})
+        self.assertFalse(self.ed.resize_canvas(4096, 1))  # unchanged size
+
+    def test_drag_corner_handle_resizes_canvas(self):
+        # 10x10 at zoom 1: corner handle sits just past (10, 10)
+        x0, y0, x1, y1 = self.ed._handle_boxes()["se"]
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        self.ed._on_mouse_move(ev(cx, cy))
+        self.assertEqual(self.ed.canvas.cget("cursor"), "size_nw_se" if sys.platform == "win32" else "bottom_right_corner")
+        self.ed._on_mouse_down(ev(cx, cy))
+        self.ed._on_mouse_drag(ev(20, 25))
+        self.assertTrue(self.ed.canvas.find_withtag("resize_outline"))
+        self.ed._on_mouse_up(ev(20, 25))
+        self.assertFalse(self.ed.canvas.find_withtag("resize_outline"))
+        self.assertEqual((self.ed.width(), self.ed.height()), (20, 25))
+        self.assertEqual(self.layer().getpixel((0, 0)), RED)  # no paint from the handle drag
+
+    def test_painting_at_image_edge_does_not_grab_handle(self):
+        self.ed.set_brush_size(1)
+        self.ed.set_color((0, 0, 0, 255))
+        self.drag(ToolType.PENCIL, (9, 9), (9, 9))  # bottom-right pixel, next to the corner handle
+        self.assertEqual((self.ed.width(), self.ed.height()), (10, 10))
+        self.assertEqual(self.layer().getpixel((9, 9)), (0, 0, 0, 255))
+
+    def test_drag_side_handles_change_one_dimension(self):
+        x0, y0, x1, y1 = self.ed._handle_boxes()["e"]
+        self.ed._on_mouse_down(ev(x0 + 2, y0 + 2))
+        self.ed._on_mouse_drag(ev(6, 40))
+        self.ed._on_mouse_up(ev(6, 40))
+        self.assertEqual((self.ed.width(), self.ed.height()), (6, 10))
+        x0, y0, x1, y1 = self.ed._handle_boxes()["s"]
+        self.ed._on_mouse_down(ev(x0 + 2, y0 + 2))
+        self.ed._on_mouse_drag(ev(40, 14))
+        self.ed._on_mouse_up(ev(40, 14))
+        self.assertEqual((self.ed.width(), self.ed.height()), (6, 14))
+
     # --- quick actions ---
     def test_grayscale_keeps_transparency(self):
         self.layer().putpixel((0, 0), (0, 0, 0, 0))
