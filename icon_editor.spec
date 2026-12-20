@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # ONE-FILE EXE BUILD
 # Build with: pyinstaller --clean --noconfirm icon_editor.spec
-# Output: dist/IconCreator.exe (single ~60MB file)
+# Output: dist/Pyicon Editor.exe (single file, about 13 MB)
 
 import sys
 from pathlib import Path
