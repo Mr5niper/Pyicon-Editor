@@ -101,59 +101,75 @@ def draw_brush_line(image, p0: tuple[int, int], p1: tuple[int, int], color: tupl
             y += sy
 
 
+def _matching_mask(image: Image.Image, target: tuple[int, int, int, int], tolerance: int) -> Image.Image:
+    """
+    "L" mask, 255 where every RGBA channel is within tolerance of target.
+    Built from whole-image Pillow operations, so it runs in C even for large images.
+    """
+    bands = image.convert("RGBA").split()
+    masks = [
+        band.point(lambda v, t=t: 255 if abs(v - t) <= tolerance else 0)
+        for band, t in zip(bands, target)
+    ]
+    out = masks[0]
+    for m in masks[1:]:
+        out = ImageChops.multiply(out, m)
+    return out
+
+
 def flood_fill_mask(image: Image.Image, seed: tuple[int, int], tolerance: int = 0) -> Image.Image | None:
     """
     Return an "L" mask (255 = in region) of the 4-connected area around seed
     whose RGBA channels each differ from the seed pixel by at most tolerance.
     Returns None if seed is outside the image.
+
+    The color test is done for the whole image in C (_matching_mask). The
+    region is then traced with a scanline fill whose run searches use
+    bytearray.find/rfind, so Python only loops once per run of pixels, not
+    once per pixel. Small fills stay fast on large images.
     """
     w, h = image.size
     sx, sy = seed
     if sx < 0 or sy < 0 or sx >= w or sy >= h:
         return None
 
-    rgba = image.convert("RGBA")
-    pixels = list(rgba.getdata())
-    target = pixels[sy * w + sx]
-    tr, tg, tb, ta = target
+    target = image.convert("RGBA").getpixel((sx, sy))
+    # avail: 0xFF where the pixel matches and has not been filled yet
+    avail = bytearray(_matching_mask(image, target, max(0, tolerance)).tobytes())
+    filled = bytearray(w * h)
+    on, off = b"\xff", b"\x00"
 
-    if tolerance <= 0:
-        def match(i):
-            return pixels[i] == target
-    else:
-        def match(i):
-            r, g, b, a = pixels[i]
-            return (abs(r - tr) <= tolerance and abs(g - tg) <= tolerance
-                    and abs(b - tb) <= tolerance and abs(a - ta) <= tolerance)
-
-    visited = bytearray(w * h)
     stack = [(sx, sy)]
     while stack:
         x, y = stack.pop()
         row = y * w
-        if visited[row + x] or not match(row + x):
+        i = row + x
+        if not avail[i]:
             continue
-        # Expand left and right along the scanline
-        left = x
-        while left > 0 and not visited[row + left - 1] and match(row + left - 1):
-            left -= 1
-        right = x
-        while right < w - 1 and not visited[row + right + 1] and match(row + right + 1):
-            right += 1
-        visited[row + left: row + right + 1] = b"\x01" * (right - left + 1)
-        # Seed the rows above and below, one seed per matching run
-        for ny in (y - 1, y + 1):
-            if ny < 0 or ny >= h:
+        # Extend the run left and right while pixels are available
+        left = avail.rfind(off, row, i) + 1
+        if left == 0:
+            left = row
+        right = avail.find(off, i, row + w)
+        if right == -1:
+            right = row + w
+        n = right - left
+        avail[left:right] = off * n
+        filled[left:right] = on * n
+        # Queue one seed per available run in the rows above and below
+        for nrow in (row - w, row + w):
+            if nrow < 0 or nrow >= w * h:
                 continue
-            nrow = ny * w
-            in_run = False
-            for nx in range(left, right + 1):
-                ok = not visited[nrow + nx] and match(nrow + nx)
-                if ok and not in_run:
-                    stack.append((nx, ny))
-                in_run = ok
+            start, end = nrow + (left - row), nrow + (right - row)
+            j = avail.find(on, start, end)
+            while j != -1:
+                stack.append((j - nrow, nrow // w))
+                k = avail.find(off, j, end)
+                if k == -1:
+                    break
+                j = avail.find(on, k, end)
 
-    return Image.frombytes("L", (w, h), bytes(visited)).point(lambda v: 255 if v else 0)
+    return Image.frombytes("L", (w, h), bytes(filled))
 
 
 def flood_fill(image: Image.Image, seed: tuple[int, int], fill_color: tuple[int, int, int, int], tolerance: int = 0) -> bool:
@@ -163,11 +179,15 @@ def flood_fill(image: Image.Image, seed: tuple[int, int], fill_color: tuple[int,
     place. Returns True if any pixel was in the region.
     """
     mask = flood_fill_mask(image, seed, tolerance)
-    if mask is None or mask.getbbox() is None:
+    bbox = mask.getbbox() if mask is not None else None
+    if bbox is None:
         return False
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    overlay.paste(tuple(fill_color), mask=mask)
-    image.alpha_composite(overlay)
+    # Only blend inside the filled area's bounding box
+    region = image.crop(bbox)
+    overlay = Image.new("RGBA", region.size, (0, 0, 0, 0))
+    overlay.paste(tuple(fill_color), mask=mask.crop(bbox))
+    region.alpha_composite(overlay)
+    image.paste(region, bbox[:2])
     return True
 
 

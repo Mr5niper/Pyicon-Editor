@@ -87,6 +87,49 @@ class FloodFillTests(unittest.TestCase):
         self.assertEqual(im.getpixel((9, 0))[3], 0)
         self.assertEqual(im.getpixel((0, 0)), (255, 0, 0, 255))
 
+    def test_matches_reference_fill_on_random_images(self):
+        import random
+
+        def reference(im, seed, tol):
+            w, h = im.size
+            px = im.load()
+            t = px[seed]
+            seen = {seed}
+            stack = [seed]
+            while stack:
+                x, y = stack.pop()
+                for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                    if (0 <= nx < w and 0 <= ny < h and (nx, ny) not in seen
+                            and all(abs(a - b) <= tol for a, b in zip(px[nx, ny], t))):
+                        seen.add((nx, ny))
+                        stack.append((nx, ny))
+            return seen
+
+        rng = random.Random(7)
+        for _ in range(150):
+            w, h = rng.randint(1, 30), rng.randint(1, 30)
+            im = Image.new("RGBA", (w, h))
+            pal = [(rng.randint(0, 255),) * 3 + (255,) for _ in range(3)]
+            im.putdata([rng.choice(pal) if rng.random() < 0.4 else pal[0] for _ in range(w * h)])
+            seed = (rng.randrange(w), rng.randrange(h))
+            tol = rng.choice([0, 0, 30, 120])
+            mask = flood_fill_mask(im, seed, tol)
+            got = {(i % w, i // w) for i, v in enumerate(mask.getdata()) if v}
+            self.assertEqual(got, reference(im, seed, tol), (w, h, seed, tol))
+
+    def test_large_small_fill_is_fast(self):
+        import time
+        im = Image.new("RGBA", (3072, 3072), (255, 255, 255, 255))
+        im.paste((0, 0, 0, 255), (10, 10, 31, 11))
+        im.paste((0, 0, 0, 255), (10, 30, 31, 31))
+        im.paste((0, 0, 0, 255), (10, 10, 11, 31))
+        im.paste((0, 0, 0, 255), (30, 10, 31, 31))
+        t = time.perf_counter()
+        self.assertTrue(flood_fill(im, (20, 20), (255, 0, 0, 255)))
+        self.assertLess(time.perf_counter() - t, 1.0)  # was ~0.9 s with the per-pixel Python version
+        self.assertEqual(im.getpixel((20, 20)), (255, 0, 0, 255))
+        self.assertEqual(im.getpixel((40, 40)), (255, 255, 255, 255))
+
     def test_seed_outside(self):
         self.assertIsNone(flood_fill_mask(self._two_halves(), (20, 0)))
 
