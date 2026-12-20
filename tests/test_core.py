@@ -74,12 +74,17 @@ class FloodFillTests(unittest.TestCase):
         self.assertEqual(im.getpixel((0, 0)), (0, 255, 0, 255))
         self.assertEqual(im.getpixel((9, 9)), (0, 0, 255, 255))
 
-    def test_translucent_fill_blends(self):
+    def test_translucent_fill_replaces(self):
         im = self._two_halves()
         flood_fill(im, (0, 0), (0, 0, 255, 128))
-        r, g, b, a = im.getpixel((0, 0))
-        self.assertEqual(a, 255)
-        self.assertTrue(100 < r < 160 and 100 < b < 160, (r, g, b))
+        self.assertEqual(im.getpixel((0, 0)), (0, 0, 255, 128))
+        self.assertEqual(im.getpixel((9, 9)), (0, 0, 255, 255))
+
+    def test_alpha_zero_fill_makes_transparent(self):
+        im = self._two_halves()
+        self.assertTrue(flood_fill(im, (0, 0), (0, 0, 0, 0)))
+        self.assertEqual(im.getpixel((0, 0))[3], 0)
+        self.assertEqual(im.getpixel((9, 9)), (0, 0, 255, 255))
 
     def test_erase_region_keeps_other_pixels(self):
         im = self._two_halves()

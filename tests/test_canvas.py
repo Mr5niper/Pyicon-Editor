@@ -87,6 +87,15 @@ class CanvasEditorTests(unittest.TestCase):
         self.assertEqual(self.ed.clipboard_image.size, (10, 10))
 
     # --- alpha ---
+    def test_alpha_zero_fill_makes_transparent(self):
+        self.ed.color = (0, 0, 0, 0)
+        self.ed.set_tool(ToolType.FILL)
+        self.ed._on_mouse_down(ev(3, 3))
+        self.ed._on_mouse_up(ev(3, 3))
+        self.assertEqual(self.count(self.layer(), lambda p: p[3] == 0), 100)
+        self.ed.undo()
+        self.assertEqual(self.layer().getpixel((3, 3)), RED)
+
     def test_translucent_brush_blends(self):
         self.ed.set_brush_size(1)
         self.ed.set_alpha(128)

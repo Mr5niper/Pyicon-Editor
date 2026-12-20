@@ -174,20 +174,14 @@ def flood_fill_mask(image: Image.Image, seed: tuple[int, int], tolerance: int = 
 
 def flood_fill(image: Image.Image, seed: tuple[int, int], fill_color: tuple[int, int, int, int], tolerance: int = 0) -> bool:
     """
-    Fill the region around seed with fill_color, alpha-blended over the
-    existing pixels (an opaque color simply replaces them). Edits image in
-    place. Returns True if any pixel was in the region.
+    Replace the region around seed with fill_color, alpha included (alpha 0
+    makes the region transparent). Edits image in place. Returns True if any
+    pixel was in the region.
     """
     mask = flood_fill_mask(image, seed, tolerance)
-    bbox = mask.getbbox() if mask is not None else None
-    if bbox is None:
+    if mask is None or mask.getbbox() is None:
         return False
-    # Only blend inside the filled area's bounding box
-    region = image.crop(bbox)
-    overlay = Image.new("RGBA", region.size, (0, 0, 0, 0))
-    overlay.paste(tuple(fill_color), mask=mask.crop(bbox))
-    region.alpha_composite(overlay)
-    image.paste(region, bbox[:2])
+    image.paste(tuple(fill_color), mask=mask)
     return True
 
 
