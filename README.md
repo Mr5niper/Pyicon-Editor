@@ -1,10 +1,10 @@
 # PyIcon Creator & Editor
 
-A full-featured, cross-platform icon creator and editor written in Python. Create, edit, and export multi-resolution Windows `.ico` files and Apple `.icns` files with full alpha transparency. Includes a compact ribbon-style toolbar, drawing tools, shapes, text, zoom/pan, quick actions, selection and move tools, and a robust CLI for automation and batch conversion.
+A full-featured, cross-platform icon creator and editor written in Python. Create, edit, and export multi-resolution Windows `.ico` files and Apple `.icns` files with full alpha transparency. Includes a compact ribbon-style toolbar, drawing tools, shapes, text, layers, zoom/pan, quick actions, selection and move tools, and a robust CLI for automation and batch conversion.
 
 - **License**: MIT
 - **OS**: Windows, macOS, Linux
-- **Python**: 3.8+ for source use; the included Windows build script requires exactly **Python 3.13.12**
+- **Python**: 3.10+ for source use; the included Windows build script requires exactly **Python 3.13.12**
 
 ---
 
@@ -43,10 +43,10 @@ Select a tool to interact with the main canvas. The active tool button appears d
 
 - **Selection (S)**: Drag a rectangle to select an area. Press `Esc` to clear
 - **Move (V)**: Drag a selected area to a new location. The floating selection preview and selection box move together, and switching tools or pressing `Esc` commits the move to the canvas
-- **Brush (B)**: Freehand drawing
+- **Brush (B)**: Freehand drawing. With Alpha below 255 the stroke blends over the pixels underneath
 - **Eraser (E)**: Erase pixels to full transparency
-- **Fill (G)**: Flood-fill an area based on color similarity
-- **Eyedropper (I)**: Click the canvas to pick an RGBA color
+- **Fill (G)**: Flood-fill an area based on color similarity (blends like the Brush when Alpha is below 255)
+- **Eyedropper (I)**: Click the canvas to pick an RGBA color; the Alpha slider follows the picked pixel
 - **Magic Eraser (M)**: Flood-fill an area with transparency
 - **Text (T)**: Click on the canvas, enter text, and stamp it using a chosen font size
 - **Shapes**:
@@ -58,18 +58,27 @@ Select a tool to interact with the main canvas. The active tool button appears d
 - **Filled**: Toggle filled mode for Rectangle and Ellipse tools
 - **Size**: Adjust stroke width for Brush, Eraser, and Shape tools
 - **Color Box**: Open the system color picker
-- **Alpha**: Set opacity from `0–255`
+- **Alpha**: Set paint opacity from `0–255`. Brush, Fill, shapes and text blend over existing pixels; the Eraser always erases fully
 - **Tol (Tolerance)**: Adjust how aggressively Fill and Magic Eraser spread across similar colors
 
 ### 4. View Controls
 - **Grid**: Toggle a 1px overlay grid, visible at `4x` zoom or higher
 - **Fit**: Fit the canvas to the current window size
-- **Reset**: Reset scrollbars to the image center
+- **Reset**: Scroll back to the top-left of the canvas
 - **Zoom Slider**: Set zoom level from `1x` to `16x`
+
+### 5. Layers Panel
+The panel on the right of the canvas lists the layers, top layer first. Drawing tools work on the selected (active) layer.
+
+- **Click** a layer to make it active; **double-click** to rename it
+- **+ / −**: Add a layer above the active one / delete the active layer
+- **▲ / ▼**: Move the active layer up or down
+- **◉**: Show or hide the active layer (hidden layers are left out of Save and Export)
+- Save PNG and the ICO/ICNS exports use all visible layers flattened together
 
 ### Top Menu Bar
 - **File**: New Canvas, Open Recent, Save, Export ICO, Export ICNS, Exit
-- **Edit**: Undo/Redo, Copy, Paste, Select All, Deselect, Quick Actions
+- **Edit**: Undo/Redo, Copy, Paste, Quick Actions (Invert, Grayscale, Flip, Trim Transparent, Make Background Transparent), Select All, Deselect
 - **View**: Grid toggle, Light/Dark/System theme
 - **Help**: About
 
@@ -84,10 +93,11 @@ Select a tool to interact with the main canvas. The active tool button appears d
 
 ### Edit
 - **Undo**: `Ctrl+Z`
-- **Redo**: `Ctrl+Y`
+- **Redo**: `Ctrl+Y` or `Ctrl+Shift+Z`
 - **Copy**: `Ctrl+C`
 - **Paste**: `Ctrl+V`
 - **Select All**: `Ctrl+A`
+- Ctrl shortcuts also work with Caps Lock on
 - **Clear Selection / Deselect / Commit Move**: `Esc`
 - **Delete Selected Area**: `Delete`
 
@@ -111,11 +121,12 @@ Select a tool to interact with the main canvas. The active tool button appears d
 The editor supports rectangular selection and moving selected pixels as a floating selection.
 
 - Draw a selection using the **Selection** tool (or use `Ctrl+A` to Select All)
-- Copy the selection using `Ctrl+C` and paste it as a new floating layer with `Ctrl+V`
+- Copy the selection using `Ctrl+C` and paste it as a floating selection with `Ctrl+V`
 - Switch to the **Move** tool and drag inside the selected region to reposition it
 - The moved selection preview and the visible selection box stay aligned while dragging
 - Press `Esc` or switch to another tool to commit the moved selection back onto the active layer
-- Press `Delete` to clear the selected area to transparency
+- Press `Delete` to clear the selected area to transparency (on a floating selection, `Delete` discards it)
+- The selection covers every pixel inside the box, including the row and column under the end point
 
 ---
 
@@ -131,7 +142,7 @@ The editor supports rectangular selection and moving selected pixels as a floati
 - Live preview of generated sizes before saving
 - Standard macOS export sizes such as `1024, 512, 256, 128, 64, 32, 16`
 - `.icns` export is handled through Pillow by saving from the largest prepared square RGBA image
-- No `icnsutil` dependency is required; current runtime dependencies are `Pillow` and `pyinstaller` only
+- No `icnsutil` dependency is required; the only runtime dependency is `Pillow`
 
 ---
 
@@ -235,6 +246,7 @@ source .venv/bin/activate
 ```bash
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt
+python -m pip install pyinstaller
 ```
 
 4. Build with PyInstaller:
@@ -270,6 +282,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt
+python -m pip install pyinstaller
 pyinstaller --clean --noconfirm icon_editor.spec
 ```
 
@@ -277,12 +290,25 @@ pyinstaller --clean --noconfirm icon_editor.spec
 
 ## Requirements
 
-Current dependencies are:
+Runtime dependencies (`requirements.txt`):
 
 ```txt
 Pillow>=10.0,<11
-pyinstaller>=6.0
 ```
+
+PyInstaller is only needed to build the executable; `BUILD_EXE.bat` installs it.
+
+---
+
+## Running the Tests
+
+The tests use Python's built-in `unittest` (no extra packages). From the project root:
+
+```bash
+python -m unittest discover tests
+```
+
+The canvas and window tests open a hidden Tk window and are skipped when no display is available.
 
 ---
 

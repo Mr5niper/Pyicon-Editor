@@ -1,6 +1,8 @@
 from enum import Enum
-from dataclasses import dataclass
-from typing import Optional, Any
+from typing import Optional, Any, Callable
+
+from PIL import Image, ImageChops, ImageDraw
+
 
 class ToolType(Enum):
     PENCIL = "pencil"
@@ -15,38 +17,63 @@ class ToolType(Enum):
     SHAPE_RECT = "shape_rect"
     SHAPE_ELLIPSE = "shape_ellipse"
 
-@dataclass
+
 class UndoRedoStack:
-    limit: int = 50
-    def __post_init__(self):
+    """
+    Linear history of snapshots. Each entry is the state AFTER an edit; the
+    first entry is the starting state. Old entries are dropped once either
+    the entry limit or the memory budget is exceeded (at least two are kept).
+    """
+
+    def __init__(self, limit: int = 50, max_bytes: int | None = None,
+                 size_of: Callable[[Any], int] | None = None):
+        self.limit = limit
+        self.max_bytes = max_bytes
+        self.size_of = size_of or (lambda snap: 0)
         self._stack: list[Any] = []
+        self._sizes: list[int] = []
         self._index: int = -1
+
     def push(self, snapshot: Any):
         if self._index < len(self._stack) - 1:
             self._stack = self._stack[: self._index + 1]
+            self._sizes = self._sizes[: self._index + 1]
         self._stack.append(snapshot)
-        if len(self._stack) > self.limit:
+        self._sizes.append(self.size_of(snapshot))
+        while len(self._stack) > 2 and (
+            len(self._stack) > self.limit
+            or (self.max_bytes is not None and sum(self._sizes) > self.max_bytes)
+        ):
             self._stack.pop(0)
+            self._sizes.pop(0)
         self._index = len(self._stack) - 1
+
     def undo(self) -> Optional[Any]:
         if self._index <= 0:
             return None
         self._index -= 1
         return self._stack[self._index]
+
     def redo(self) -> Optional[Any]:
         if self._index >= len(self._stack) - 1:
             return None
         self._index += 1
         return self._stack[self._index]
+
     def clear(self):
         self._stack.clear()
+        self._sizes.clear()
         self._index = -1
 
+    def __len__(self):
+        return len(self._stack)
+
+
 def draw_brush_line(image, p0: tuple[int, int], p1: tuple[int, int], color: tuple[int, int, int, int], brush_size: int):
-    from PIL import ImageDraw
+    """Draw round dots along a Bresenham line. Pixels are replaced, not blended."""
     x0, y0 = p0
     x1, y1 = p1
-    draw = ImageDraw.Draw(image, "RGBA")
+    draw = ImageDraw.Draw(image)
     dx = abs(x1 - x0)
     dy = abs(y1 - y0)
     x, y = x0, y0
@@ -54,12 +81,13 @@ def draw_brush_line(image, p0: tuple[int, int], p1: tuple[int, int], color: tupl
     sy = 1 if y0 < y1 else -1
     err = dx - dy
     half = brush_size // 2
+
     def dot(px, py):
         if brush_size <= 1:
             draw.point((px, py), fill=color)
         else:
-            bbox = (px - half, py - half, px + half, py + half)
-            draw.ellipse(bbox, fill=color)
+            draw.ellipse((px - half, py - half, px + half, py + half), fill=color)
+
     while True:
         dot(x, y)
         if x == x1 and y == y1:
@@ -72,35 +100,90 @@ def draw_brush_line(image, p0: tuple[int, int], p1: tuple[int, int], color: tupl
             err += dx
             y += sy
 
-def flood_fill(image, seed: tuple[int, int], fill_color: tuple[int, int, int, int], tolerance: int = 0):
+
+def flood_fill_mask(image: Image.Image, seed: tuple[int, int], tolerance: int = 0) -> Image.Image | None:
+    """
+    Return an "L" mask (255 = in region) of the 4-connected area around seed
+    whose RGBA channels each differ from the seed pixel by at most tolerance.
+    Returns None if seed is outside the image.
+    """
     w, h = image.size
-    px = image.load()
-    x, y = seed
-    if x < 0 or y < 0 or x >= w or y >= h:
-        return
+    sx, sy = seed
+    if sx < 0 or sy < 0 or sx >= w or sy >= h:
+        return None
 
-    target = px[seed]
-    if target == fill_color:
-        return
+    rgba = image.convert("RGBA")
+    pixels = list(rgba.getdata())
+    target = pixels[sy * w + sx]
+    tr, tg, tb, ta = target
 
-    def close_enough(c1, c2):
-        return (
-            abs(c1[0] - c2[0]) <= tolerance and
-            abs(c1[1] - c2[1]) <= tolerance and
-            abs(c1[2] - c2[2]) <= tolerance and
-            abs(c1[3] - c2[3]) <= tolerance
-        )
+    if tolerance <= 0:
+        def match(i):
+            return pixels[i] == target
+    else:
+        def match(i):
+            r, g, b, a = pixels[i]
+            return (abs(r - tr) <= tolerance and abs(g - tg) <= tolerance
+                    and abs(b - tb) <= tolerance and abs(a - ta) <= tolerance)
 
-    stack = [seed]
+    visited = bytearray(w * h)
+    stack = [(sx, sy)]
     while stack:
-        cx, cy = stack.pop()
-        if cx < 0 or cy < 0 or cx >= w or cy >= h:
+        x, y = stack.pop()
+        row = y * w
+        if visited[row + x] or not match(row + x):
             continue
-            
-        # 1. Check if the current pixel matches our target color group first
-        if close_enough(px[cx, cy], target) and px[cx, cy] != fill_color:
-            # 2. Paint the pixel safely AFTER the verification check passes
-            px[cx, cy] = fill_color
-            
-            # 3. Queue up the neighboring coordinates
-            stack.extend([(cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)])
+        # Expand left and right along the scanline
+        left = x
+        while left > 0 and not visited[row + left - 1] and match(row + left - 1):
+            left -= 1
+        right = x
+        while right < w - 1 and not visited[row + right + 1] and match(row + right + 1):
+            right += 1
+        visited[row + left: row + right + 1] = b"\x01" * (right - left + 1)
+        # Seed the rows above and below, one seed per matching run
+        for ny in (y - 1, y + 1):
+            if ny < 0 or ny >= h:
+                continue
+            nrow = ny * w
+            in_run = False
+            for nx in range(left, right + 1):
+                ok = not visited[nrow + nx] and match(nrow + nx)
+                if ok and not in_run:
+                    stack.append((nx, ny))
+                in_run = ok
+
+    return Image.frombytes("L", (w, h), bytes(visited)).point(lambda v: 255 if v else 0)
+
+
+def flood_fill(image: Image.Image, seed: tuple[int, int], fill_color: tuple[int, int, int, int], tolerance: int = 0) -> bool:
+    """
+    Fill the region around seed with fill_color, alpha-blended over the
+    existing pixels (an opaque color simply replaces them). Edits image in
+    place. Returns True if any pixel was in the region.
+    """
+    mask = flood_fill_mask(image, seed, tolerance)
+    if mask is None or mask.getbbox() is None:
+        return False
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    overlay.paste(tuple(fill_color), mask=mask)
+    image.alpha_composite(overlay)
+    return True
+
+
+def erase_region(image: Image.Image, seed: tuple[int, int], tolerance: int = 0) -> bool:
+    """Make the region around seed fully transparent (keeps RGB). Returns True if anything changed."""
+    mask = flood_fill_mask(image, seed, tolerance)
+    if mask is None or mask.getbbox() is None:
+        return False
+    alpha = image.getchannel("A")
+    alpha.paste(0, mask=mask)
+    image.putalpha(alpha)
+    return True
+
+
+def color_mask(image: Image.Image, rgb: tuple[int, int, int]) -> Image.Image:
+    """Return an "L" mask (255 where the pixel's RGB equals rgb exactly)."""
+    r, g, b = image.convert("RGB").split()
+    masks = [ch.point(lambda v, t=t: 255 if v == t else 0) for ch, t in zip((r, g, b), rgb)]
+    return ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2])

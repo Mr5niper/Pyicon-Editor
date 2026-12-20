@@ -1,4 +1,4 @@
 # Runtime dependencies for Icon Creator & Editor
+# (PyInstaller is a build-time tool: BUILD_EXE.bat installs it separately)
 
 Pillow>=10.0,<11
-pyinstaller>=6.0
